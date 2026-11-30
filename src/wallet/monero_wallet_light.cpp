@@ -922,6 +922,7 @@ namespace monero {
     }
 
     void on_sync_start(uint64_t start_height) {
+      boost::lock_guard<boost::recursive_mutex> notification_lock(m_notification_mutex);
       tools::threadpool::waiter waiter(*m_notification_pool);
       m_notification_pool->submit(&waiter, [this, start_height]() {
         if (m_sync_start_height != boost::none || m_sync_end_height != boost::none) throw std::runtime_error("Sync start or end height should not already be allocated, is previous sync in progress?");
@@ -932,6 +933,7 @@ namespace monero {
     }
 
     void on_sync_end() {
+      boost::lock_guard<boost::recursive_mutex> notification_lock(m_notification_mutex);
       tools::threadpool::waiter waiter(*m_notification_pool);
       m_notification_pool->submit(&waiter, [this]() {
         check_for_changed_balances();
@@ -944,6 +946,7 @@ namespace monero {
     }
 
     void on_new_block(uint64_t height) {
+      boost::lock_guard<boost::recursive_mutex> notification_lock(m_notification_mutex);
       if (m_wallet.get_listeners().empty()) return;
 
       // ignore notifications before sync start height, irrelevant to clients
@@ -971,6 +974,7 @@ namespace monero {
 
     void on_spend_tx_hashes(const std::vector<std::string>& tx_hashes) {
       if (m_wallet.get_listeners().empty()) return;
+      boost::lock_guard<boost::recursive_mutex> notification_lock(m_notification_mutex);
       monero_tx_query tx_query;
       tx_query.m_hashes = tx_hashes;
       tx_query.m_include_outputs = true;
@@ -979,6 +983,7 @@ namespace monero {
     }
 
     void on_spend_txs(const std::vector<std::shared_ptr<monero_tx_wallet>>& txs) {
+      boost::lock_guard<boost::recursive_mutex> notification_lock(m_notification_mutex);
       if (m_wallet.get_listeners().empty()) return;
       tools::threadpool::waiter waiter(*m_notification_pool);
       m_notification_pool->submit(&waiter, [this, txs]() {
@@ -1007,6 +1012,7 @@ namespace monero {
     std::set<std::string> m_prev_unconfirmed_tx_hashes;      // unconfirmed txs seen as of the last diff, to detect newly-confirmed ones
     std::set<std::string> m_prev_locked_tx_hashes;           // locked txs seen as of the last diff, to detect newly-unlocked ones
     std::unique_ptr<tools::threadpool> m_notification_pool;  // threadpool of size 1 to queue notifications for external announcement
+    boost::recursive_mutex m_notification_mutex;             // the sync thread and the threads that spend enter an announcement at the same time, and nothing orders their entries
 
     bool check_for_changed_balances() {
       uint64_t balance = m_wallet.get_balance();
@@ -1071,8 +1077,10 @@ namespace monero {
       // notify spent outputs
       if (tx->m_outgoing_transfer != nullptr) {
 
-        // the amount of the inputs includes the change, which is notified as a received output
-        uint64_t input_amount = tx->m_outgoing_transfer->m_amount.get() + tx->m_fee.get();
+        // the amount of the inputs includes the change, which is notified as a received output.
+        // the fee is a monero-lws-specific field which spec-conformant servers omit, so it reads as
+        // nothing instead of crashing the notification on an empty optional
+        uint64_t input_amount = tx->m_outgoing_transfer->m_amount.get() + tx->m_fee.value_or(0);
         if (is_confirmed) input_amount = m_wallet.m_cache->get_tx(tx->m_hash.get())->m_total_sent.get();
         else if (constructed_tx != nullptr) input_amount += constructed_tx->m_change_amount.value_or(0);
 
@@ -1448,16 +1456,19 @@ namespace monero {
 
   void monero_wallet_light::add_listener(monero_wallet_listener& listener) {
     assert_not_closed();
+    boost::lock_guard<boost::recursive_mutex> guard(m_listeners_mutex);
     m_listeners.insert(&listener);
   }
 
   void monero_wallet_light::remove_listener(monero_wallet_listener& listener) {
     assert_not_closed();
+    boost::lock_guard<boost::recursive_mutex> guard(m_listeners_mutex);
     m_listeners.erase(&listener);
   }
 
   std::set<monero_wallet_listener*> monero_wallet_light::get_listeners() {
     assert_not_closed();
+    boost::lock_guard<boost::recursive_mutex> guard(m_listeners_mutex);
     return m_listeners;
   }
 
@@ -1573,6 +1584,7 @@ namespace monero {
 
   uint64_t monero_wallet_light::get_height() const {
     assert_not_closed();
+    sync_op_lock op_lock(*this); // do not read the scanned height while the sync thread refreshes the cache
     return m_cache->get_scanned_block_height() + 1;
   }
 
@@ -1611,31 +1623,37 @@ namespace monero {
 
   uint64_t monero_wallet_light::get_balance() const {
     assert_not_closed();
+    sync_op_lock op_lock(*this); // do not read the balance while the sync thread recalculates it
     return m_cache->get_balance();
   }
 
   uint64_t monero_wallet_light::get_balance(uint32_t account_index) const {
     assert_not_closed();
+    sync_op_lock op_lock(*this); // do not read the balance while the sync thread recalculates it
     return m_cache->get_balance(account_index);
   }
 
   uint64_t monero_wallet_light::get_balance(uint32_t account_idx, uint32_t subaddress_idx) const {
     assert_not_closed();
+    sync_op_lock op_lock(*this); // do not read the balance while the sync thread recalculates it
     return m_cache->get_balance(account_idx, subaddress_idx);
   }
 
   uint64_t monero_wallet_light::get_unlocked_balance() const {
     assert_not_closed();
+    sync_op_lock op_lock(*this); // do not read the balance while the sync thread recalculates it
     return m_cache->get_unlocked_balance();
   }
 
   uint64_t monero_wallet_light::get_unlocked_balance(uint32_t account_index) const {
     assert_not_closed();
+    sync_op_lock op_lock(*this); // do not read the balance while the sync thread recalculates it
     return m_cache->get_unlocked_balance(account_index);
   }
 
   uint64_t monero_wallet_light::get_unlocked_balance(uint32_t account_idx, uint32_t subaddress_idx) const {
     assert_not_closed();
+    sync_op_lock op_lock(*this); // do not read the balance while the sync thread recalculates it
     return m_cache->get_unlocked_balance(account_idx, subaddress_idx);
   }
 
@@ -1694,6 +1712,7 @@ namespace monero {
 
   std::vector<monero_subaddress> monero_wallet_light::get_subaddresses(const uint32_t account_idx, const std::vector<uint32_t>& subaddress_indices) const {
     assert_not_closed();
+    sync_op_lock op_lock(*this); // do not read the balances while the sync thread recalculates them
     std::vector<monero_subaddress> subaddresses = get_subaddresses_aux(account_idx, subaddress_indices);
     for(monero_subaddress& subaddress : subaddresses) m_cache->init_subaddress(subaddress);
     return subaddresses;
@@ -1734,6 +1753,7 @@ namespace monero {
 
   monero_subaddress monero_wallet_light::get_subaddress(const uint32_t account_idx, const uint32_t subaddress_idx) const {
     assert_not_closed();
+    sync_op_lock op_lock(*this); // do not read the balances while the sync thread recalculates them
     std::vector<uint32_t> indices;
     indices.push_back(subaddress_idx);
     std::vector<monero_subaddress> subaddresses = monero_wallet_keys::get_subaddresses(account_idx, indices);
@@ -2009,6 +2029,8 @@ namespace monero {
     // validate and parse tx hash
     crypto::hash txid;
     if (!epee::string_tools::hex_to_pod(tx_hash, txid)) throw std::runtime_error("TX hash has invalid format");
+
+    sync_op_lock op_lock(*this); // do not read the tx keys while another thread adds one
 
     crypto::secret_key tx_key;
     std::vector<crypto::secret_key> additional_tx_keys;
@@ -2548,6 +2570,7 @@ namespace monero {
   std::vector<std::shared_ptr<monero_tx_wallet>> monero_wallet_light::get_txs(const monero_tx_query& query) const {
     MTRACE("monero_wallet_light::get_txs(query)");
     assert_not_closed();
+    sync_op_lock op_lock(*this); // do not read the txs while the sync thread reassigns them
 
     // copy query
     std::shared_ptr<monero_tx_query> query_sp = std::make_shared<monero_tx_query>(query); // convert to shared pointer
@@ -2653,6 +2676,7 @@ namespace monero {
 
   std::vector<std::shared_ptr<monero_transfer>> monero_wallet_light::get_transfers(const monero_transfer_query& query) const {
     assert_not_closed();
+    sync_op_lock op_lock(*this); // do not read the transfers while the sync thread reassigns the txs
     // get transfers directly if query does not require tx context (e.g. other transfers, outputs)
     if (!monero_transfer_query::is_contextual(query)) return get_transfers_aux(query);
 
@@ -2668,6 +2692,7 @@ namespace monero {
 
   std::vector<std::shared_ptr<monero_output_wallet>> monero_wallet_light::get_outputs(const monero_output_query& query) const {
     assert_not_closed();
+    sync_op_lock op_lock(*this); // do not read the outputs while the sync thread reassigns them
     // get outputs directly if query does not require tx context (e.g. other outputs, transfers)
     if (!monero_output_query::is_contextual(query)) return get_outputs_aux(query);
 
@@ -2881,9 +2906,15 @@ namespace monero {
     wallet.m_sync_data_mutex.lock();
   }
 
-  monero_wallet_light::sync_op_lock::~sync_op_lock() {
+  void monero_wallet_light::sync_op_lock::unlock() {
+    if (!m_locked) return;
+    m_locked = false;
     m_wallet.m_num_sync_pauses--; // resume background sync before unlocking so the sync does not yield to a finished operation
     m_wallet.m_sync_data_mutex.unlock();
+  }
+
+  monero_wallet_light::sync_op_lock::~sync_op_lock() {
+    unlock();
   }
 
   void monero_wallet_light::init_common() {
