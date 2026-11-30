@@ -2996,7 +2996,13 @@ namespace monero {
 
       auto cached_key_image = m_key_image_cache->get(output->m_tx_pub_key.get(), output->m_index.get(), account_idx, subaddress_idx);
       if (cached_key_image != nullptr) key_image = cached_key_image;
-      else if (!is_view_only()) key_image = generate_key_image(output->m_tx_pub_key.get(), output->m_index.get(), account_idx, subaddress_idx);
+      else if (!is_view_only()) {
+        crypto::public_key expected_pub_key;
+        if (!epee::string_tools::hex_to_pod(output->m_public_key.get(), expected_pub_key)) throw std::runtime_error("Failed to parse output public key at index " + std::to_string(n));
+        crypto::public_key tx_pub_key;
+        if (!epee::string_tools::hex_to_pod(output->m_tx_pub_key.get(), tx_pub_key)) throw std::runtime_error("Failed to parse output tx public key at index " + std::to_string(n));
+        key_image = monero_utils::generate_key_image(tx_pub_key, output->m_index.get(), cryptonote::subaddress_index{account_idx, subaddress_idx}, m_account, boost::optional<crypto::public_key>(expected_pub_key));
+      }
       result->m_key_images.push_back(key_image);
     }
 
@@ -3535,16 +3541,24 @@ namespace monero {
     bool checked_unconfirmed = false;
 
     if (!spent && !output->is_key_image_known()) {
-      try {
-        output->m_key_image = generate_key_image(tx_pub_key, output_idx, account_idx, subaddress_idx)->m_hex;
-        // check key image is spent in unconfirmed transactions
-        spent = m_cache->is_key_image_spent(output->m_key_image.get(), pool_key_images);
-        checked_unconfirmed = true;
-      }
-      catch (...) {
-        if (is_view_only()) m_key_image_cache->set(nullptr, tx_pub_key, output_idx, account_idx, subaddress_idx, true);
+      if (is_view_only()) {
+        // a wallet that only reads cannot make the key image itself, which the server's spent
+        // outputs answer instead: the null key image marks the output as one whose spending
+        // it cannot know until the server says it
+        m_key_image_cache->set(nullptr, tx_pub_key, output_idx, account_idx, subaddress_idx, true);
         return false;
       }
+      // the expected one-time key is the one the server names for the output, which the derivation
+      // checks itself against before it signs: a field that does not read names a broken or
+      // hostile answer, which errors here instead of counting the output as spendable money
+      crypto::public_key expected_pub_key;
+      if (!epee::string_tools::hex_to_pod(output->m_public_key.get(), expected_pub_key)) throw std::runtime_error("Failed to parse output public key");
+      crypto::public_key tx_pub_key_pod;
+      if (!epee::string_tools::hex_to_pod(tx_pub_key, tx_pub_key_pod)) throw std::runtime_error("Failed to parse output tx public key");
+      output->m_key_image = monero_utils::generate_key_image(tx_pub_key_pod, output_idx, cryptonote::subaddress_index{account_idx, subaddress_idx}, m_account, boost::optional<crypto::public_key>(expected_pub_key))->m_hex;
+      // check key image is spent in unconfirmed transactions
+      spent = m_cache->is_key_image_spent(output->m_key_image.get(), pool_key_images);
+      checked_unconfirmed = true;
     }
 
     if (!checked_unconfirmed && !spent && output->is_key_image_known()) {
@@ -3558,7 +3572,37 @@ namespace monero {
   bool monero_wallet_light::is_spend_real(const std::shared_ptr<monero_spend>& spend) const {
     if (spend->m_key_image == boost::none) return false;
     std::string key_image = spend->m_key_image.get();
-    return is_key_image_ours(key_image, spend->m_tx_pub_key.get(), spend->m_out_index.get(), spend->m_sender->m_maj_i, spend->m_sender->m_min_i);
+    if (spend->m_sender != nullptr) {
+      return is_key_image_ours(key_image, spend->m_tx_pub_key.get(), spend->m_out_index.get(), spend->m_sender->m_maj_i, spend->m_sender->m_min_i);
+    }
+    // sender is a monero-lws-specific field which spec-conformant servers omit: the spend does not say
+    // which subaddress it came from, so the key image is tested against every one the wallet knows, and
+    // not just the primary address, which would call the spends of the other subaddresses fake
+    for (const auto& kv : m_cache->m_subaddresses) {
+      if (is_key_image_ours(key_image, spend->m_tx_pub_key.get(), spend->m_out_index.get(), kv.second.major, kv.second.minor)) return true;
+    }
+    return false;
+  }
+
+  bool monero_wallet_light::is_spend_verifiable(const std::shared_ptr<monero_spend>& spend) const {
+    // a full wallet can always derive key images to verify candidate spends; a view-only wallet
+    // cannot (is_key_image_ours returns false on the uncached path) so a candidate spend is only
+    // verifiable when its key image was previously cached, e.g. by import_key_images
+    if (!is_view_only()) return true;
+    if (spend->m_sender != nullptr) {
+      return m_key_image_cache->get(spend->m_tx_pub_key.get(), spend->m_out_index.get(), spend->m_sender->m_maj_i, spend->m_sender->m_min_i) != nullptr;
+    }
+    // the spend does not say which subaddress it came from, so the cache of imported key images is
+    // looked in at every subaddress the wallet knows, or the spends of the other ones stay unrefined
+    for (const auto& kv : m_cache->m_subaddresses) {
+      if (m_key_image_cache->get(spend->m_tx_pub_key.get(), spend->m_out_index.get(), kv.second.major, kv.second.minor) != nullptr) return true;
+    }
+    return false;
+  }
+
+  uint64_t monero_wallet_light::get_unrefined_spend_count() const {
+    assert_not_closed();
+    return m_unrefined_spend_count;
   }
 
   void monero_wallet_light::run_sync_loop() {
@@ -3648,6 +3692,7 @@ namespace monero {
       monero_get_unspent_outs_response unspent_outs = *m_client->get_unspent_outs(0, 0);
       m_cache->m_subaddrs = m_client->get_subaddrs();
       process_subaddresses();
+      m_unrefined_spend_count = 0;
       process_txs(address_txs);
       unspent_outs.m_amount = process_outputs(unspent_outs.m_outputs, unspent_outs.m_amount.value_or(0));
       const uint64_t new_outs_amount = unspent_outs.m_amount.get();
@@ -3694,7 +3739,11 @@ namespace monero {
       size_t out_idx = 0;
 
       for (auto& spend : tx->m_spent_outputs) {
-        if (!is_spend_real(spend)) {
+        if (!is_spend_verifiable(spend)) {
+          // view-only wallet without a cached key image cannot disprove the candidate spend:
+          // keep the server's conservative amount so spent funds are not shown as available
+          m_unrefined_spend_count++;
+        } else if (!is_spend_real(spend)) {
           uint64_t spend_amount = spend->m_amount.get();
           if (spend_amount > tx_total_sent) throw std::runtime_error("tx total sent is negative: " + tx->m_hash.get());
           tx_total_sent -= spend_amount;
