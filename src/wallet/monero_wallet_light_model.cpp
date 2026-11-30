@@ -686,6 +686,11 @@ namespace monero {
     m_subaddrs->m_all_subaddrs = std::make_shared<monero_subaddrs>();
   }
 
+  monero_wallet_light_cache::~monero_wallet_light_cache() {
+    MTRACE("monero_wallet_light_cache::~monero_wallet_light_cache()");
+    for (auto& kv : m_self_constructed_txs) monero_utils::free(kv.second);
+  }
+
   std::vector<std::shared_ptr<monero_output_light>> monero_wallet_light_cache::get_outputs(uint32_t account_idx) const {
     auto all = get_spent(account_idx);
     auto unspent = get_unspent(account_idx);
@@ -749,7 +754,7 @@ namespace monero {
       }
 
       for (const auto& output : kv.second) {
-        if (output->m_frozen.value_or(false) || get_num_blocks_to_unlock(output->m_tx_hash.get()) > 0) continue;
+        if (output->m_frozen.value_or(false) || (output->m_key_image != boost::none && m_frozen_key_images.count(output->m_key_image.get()) > 0) || get_num_blocks_to_unlock(output->m_tx_hash.get()) > 0) continue;
         if (output->is_key_image_known() && pool_key_images.count(output->m_key_image.get())) continue;
         spendable.push_back(output);
       }
@@ -839,6 +844,12 @@ namespace monero {
     for (const auto &output : m_outputs) {
       output->m_cache_index = index;
 
+      // the outputs that a sync handed out are fresh objects, which take the frozen setting of their
+      // identity back: their key image is not derived yet, which the spend path derives when it needs it
+      if (output->m_tx_pub_key != boost::none && output->m_index != boost::none) {
+        if (m_frozen_output_identities.count(output->m_tx_pub_key.get() + ":" + std::to_string(output->m_index.get())) > 0) output->m_frozen = true;
+      }
+
       if (output->is_spent() || (output->is_key_image_known() && pool_key_images.count(output->m_key_image.get()))) {
         m_spent[output->m_recipient->m_maj_i][output->m_recipient->m_min_i].push_back(output);
       } else {
@@ -902,6 +913,11 @@ namespace monero {
 
         for(const auto &output : kv2.second) {
           if (output->is_key_image_known() && pool_key_images.count(output->m_key_image.get())) continue;
+          // an output that the wallet froze counts in the balance of neither the unlocked money nor the
+          // total: the spend path refuses it, and a balance that says it is there offers money that the
+          // wallet cannot send
+          bool frozen = output->m_frozen.value_or(false) || (output->m_key_image != boost::none && m_frozen_key_images.count(output->m_key_image.get()) > 0);
+          if (frozen) continue;
           bool locked = get_num_blocks_to_unlock(output->m_tx_hash.get()) > 0;
           uint64_t amount = output->m_amount.get();
           subaddress_balance += amount;
@@ -929,9 +945,11 @@ namespace monero {
       uint64_t change_amount = 0;
       if (tx->m_change_amount != boost::none) change_amount = tx->m_change_amount.get();
 
+      // the change of a pending tx goes to the account that sent it, and not always to the primary one
+      uint32_t change_account_idx = tx->m_outgoing_transfer != nullptr && tx->m_outgoing_transfer->m_account_index != boost::none ? tx->m_outgoing_transfer->m_account_index.get() : 0;
       m_balance += change_amount;
-      m_account_balance[0] += change_amount;
-      m_subaddress_balance[0][0] += change_amount;
+      m_account_balance[change_account_idx] += change_amount;
+      m_subaddress_balance[change_account_idx][0] += change_amount;
 
       for (const std::shared_ptr<monero_output> &out : tx->m_outputs) {
         std::shared_ptr<monero_output_wallet> output = std::dynamic_pointer_cast<monero_output_wallet>(out);
@@ -986,13 +1004,25 @@ namespace monero {
     auto it = m_key_image_index.find(key_image);
     if (it == m_key_image_index.end()) throw std::runtime_error("Key image not found");
     m_outputs[it->second]->m_frozen = frozen;
+    // the sync replaces the outputs, so the setting lives in the sets and not only on the object: the key
+    // image for the spends and the identity for the outputs that a sync hands out before their key image
+    // is derived
+    std::string identity = m_outputs[it->second]->m_tx_pub_key.get() + ":" + std::to_string(m_outputs[it->second]->m_index.get());
+    if (frozen) {
+      m_frozen_key_images.insert(key_image);
+      m_frozen_output_identities.insert(identity);
+    }
+    else {
+      m_frozen_key_images.erase(key_image);
+      m_frozen_output_identities.erase(identity);
+    }
   }
 
   bool monero_wallet_light_cache::is_key_image_frozen(const std::string& key_image) const {
     validate_key_image(key_image);
     auto it = m_key_image_index.find(key_image);
     if (it == m_key_image_index.end()) throw std::runtime_error("Key image not found");
-    return m_outputs[it->second]->m_frozen.value_or(false);
+    return m_outputs[it->second]->m_frozen.value_or(false) || m_frozen_key_images.count(key_image) > 0;
   }
 
   std::shared_ptr<monero_output_light> monero_wallet_light_cache::get_output(const std::string& key_image) const {
@@ -1033,8 +1063,17 @@ namespace monero {
       const auto &out = unspent_outs[n];
       uint64_t out_amount = out->m_amount.get();
       auto internal_output_index = out->m_index.get();
+      // the index comes from the server: a garbage one would resize the prefix by billions of outputs
+      if (internal_output_index > 100000) throw std::runtime_error("output index is out of the range of a transaction: " + std::to_string(internal_output_index));
       std::string tx_hash = out->m_tx_hash.get();
-      uint64_t unlock_time = get_tx(tx_hash)->m_unlock_time.get();
+      // the tx can be missing in the window of the two requests of a sync, like the unlock path: the
+      // prefix of the export carries no lock then, which the next export after the next sync corrects
+      uint64_t unlock_time;
+      {
+        boost::lock_guard<boost::recursive_mutex> lock(m_mutex);
+        auto tx_it = m_txs.find(tx_hash);
+        unlock_time = tx_it == m_txs.end() ? 0 : tx_it->second->m_unlock_time.get();
+      }
 
       crypto::public_key public_key;
       crypto::public_key tx_pub_key;
@@ -1110,6 +1149,33 @@ namespace monero {
       }
       m_txs[tx_hash] = std::move(tx);
     }
+
+    // a transaction of the wallet that the chain held and does not list anymore is back in the pool as
+    // far as the wallet knows, which the time it was relayed says is not true forever: the mempool of a
+    // node drops its transactions after a day, and one that the wallet relayed and that never came back
+    // failed, or its pending balance stays phantom forever
+    const uint64_t now = static_cast<uint64_t>(time(NULL));
+    for (auto& kv : m_self_constructed_txs) {
+      const auto& self_tx = kv.second;
+      if (self_tx == nullptr || self_tx->m_is_confirmed != true) continue;
+      if (tx_list_index.find(kv.first) != tx_list_index.end()) continue;
+      self_tx->m_is_confirmed = false;
+      self_tx->m_in_tx_pool = true;
+      self_tx->m_is_failed = false;
+      self_tx->m_block = nullptr;
+      m_self_constructed_tx_relay_times[kv.first] = now;
+    }
+    for (auto& kv : m_self_constructed_txs) {
+      const auto& self_tx = kv.second;
+      if (self_tx == nullptr || self_tx->m_is_confirmed == true || self_tx->m_is_failed == true) continue;
+      if (self_tx->m_is_relayed != true) continue;
+      auto relay_time_it = m_self_constructed_tx_relay_times.find(kv.first);
+      if (relay_time_it == m_self_constructed_tx_relay_times.end()) continue; // no relay time on record, which says nothing about the transaction
+      if (now < relay_time_it->second + CRYPTONOTE_MEMPOOL_TX_LIVETIME) continue;
+      self_tx->m_is_failed = true;
+      self_tx->m_in_tx_pool = false;
+    }
+
     if (m_block_reward == 0) m_block_reward = monero_wallet_utils::TAIL_EMISSION_REWARD;
 
     for (const auto &spend : addr_info_response.m_spent_outputs) {
@@ -1173,6 +1239,9 @@ namespace monero {
       tx->m_outputs.push_back(change_out);
     }
     m_self_constructed_txs[tx_hash] = tx;
+    // the relay of the wallet's own transaction starts the clock of its demotion: one that the chain
+    // never holds is failed after the mempool of a node drops it, which the refresh judges
+    if (tx->m_is_relayed == true) m_self_constructed_tx_relay_times[tx_hash] = static_cast<uint64_t>(time(NULL));
   }
 
   void monero_wallet_light_cache::for_each_unconfirmed_tx(const std::function<void(const std::string&, const std::shared_ptr<monero_tx_wallet>&)>& visitor) const {
@@ -1183,7 +1252,13 @@ namespace monero {
   }
 
   uint64_t monero_wallet_light_cache::get_num_blocks_to_unlock(const std::string& tx_hash) const {
-    const auto& tx = get_tx(tx_hash);
+    // the address txs and the unspent outs arrive in two requests, so an output can name a tx that the
+    // txs response does not have: the output is treated as unlocked, which the next sync corrects, and
+    // not as an error that leaves the balance of a partial sync
+    boost::lock_guard<boost::recursive_mutex> lock(m_mutex);
+    auto it = m_txs.find(tx_hash);
+    if (it == m_txs.end()) return 0;
+    const auto& tx = it->second;
     uint64_t current_height = get_scanned_block_height() + 1;
     uint64_t tx_height = tx->m_mempool.get() ? current_height : tx->m_height.get();
     uint64_t unlock_time = tx->m_unlock_time.get();
@@ -1328,7 +1403,7 @@ namespace monero {
     if (out->is_key_image_known()) {
       output->m_key_image = std::make_shared<monero_key_image>();
       output->m_key_image.get()->m_hex = out->m_key_image;
-      output->m_is_frozen = out->m_frozen.value_or(false);
+      output->m_is_frozen = out->m_frozen.value_or(false) || (out->m_key_image != boost::none && m_frozen_key_images.count(out->m_key_image.get()) > 0);
       if (!*output->m_is_spent) output->m_is_spent = is_key_image_spent(out->m_key_image.get(), pool_key_images);
     }
 

@@ -372,7 +372,6 @@ namespace monero {
     void calculate_balance();
 
     // transactions
-    std::shared_ptr<monero_tx_light> get_tx(const std::string& hash) const;
     std::vector<std::shared_ptr<monero_tx_light>> get_txs() const { return m_tx_list; }
     void add_unconfirmed_tx(const std::shared_ptr<monero_tx_wallet>& tx, const std::string& change_pubkey = "");
     void for_each_unconfirmed_tx(const std::function<void(const std::string&, const std::shared_ptr<monero_tx_wallet>&)>& visitor) const;
@@ -419,14 +418,32 @@ namespace monero {
     uint64_t get_num_blocks_to_unlock(uint32_t account_idx, uint32_t subaddress_idx) const;
     void init_subaddress(monero_subaddress& subaddress) const;
 
+    /**
+     * Get the tx of a hash that the account received or sent, which throws when the store does not have it.
+     *
+     * @param hash is the hash of the tx
+     * @return the tx of the hash
+     */
+    std::shared_ptr<monero_tx_light> get_tx(const std::string& hash) const;
+
   private:
     mutable boost::recursive_mutex m_mutex;
     std::shared_ptr<monero_key_image_cache> m_key_image_cache;
+
+    // the frozen key images, which a sync replaces the outputs they mark, so the setting outlives them
+    std::set<std::string> m_frozen_key_images;
+    // the outputs of a sync arrive without their key images, which the wallet derives only when it
+    // spends: the frozen setting also lives by the identity of the output, the one-time key of its
+    // transaction and its index in it, which every answer names
+    std::set<std::string> m_frozen_output_identities;
 
     // transactions
     serializable_unordered_map<std::string, std::shared_ptr<monero_tx_light>> m_txs;
     std::vector<std::shared_ptr<monero_tx_light>> m_tx_list;
     serializable_unordered_map<std::string, std::shared_ptr<monero_tx_wallet>> m_self_constructed_txs;
+    // the unix seconds that the wallet relayed its own transactions, which the demotion of the ones
+    // that the chain never held reads
+    std::unordered_map<std::string, uint64_t> m_self_constructed_tx_relay_times;
     serializable_unordered_map<std::string, bool> m_spent_key_images;
 
     void set_txs(monero_get_address_txs_response& response, const monero_get_address_info_response& addr_info_response);

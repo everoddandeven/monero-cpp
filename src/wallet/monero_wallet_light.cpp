@@ -1258,7 +1258,7 @@ namespace monero {
     if (offset_set) spend_key_sk = cryptonote::decrypt_key(spend_key_sk, config.m_seed_offset.get());
 
     // initialize wallet account
-    monero_wallet_light* wallet = new monero_wallet_light(rpc);
+    std::unique_ptr<monero_wallet_light> wallet(new monero_wallet_light(rpc)); // freed when the setup throws
     wallet->m_account = cryptonote::account_base{};
     crypto::secret_key spend_key_val = wallet->m_account.generate(spend_key_sk, true, false);
 
@@ -1283,7 +1283,7 @@ namespace monero {
     }
     else if (config.m_restore_height != boost::none) throw std::runtime_error("Cannote restore wallet from height: wallet is not connected to lws");
 
-    return wallet;
+    return wallet.release();
   }
 
   monero_wallet_light* monero_wallet_light::create_wallet_from_keys(monero_wallet_config& config, const std::shared_ptr<monero_rpc_connection>& rpc) {
@@ -1344,7 +1344,7 @@ namespace monero {
     }
 
     // initialize wallet account
-    monero_wallet_light* wallet = new monero_wallet_light(rpc);
+    std::unique_ptr<monero_wallet_light> wallet(new monero_wallet_light(rpc)); // freed when the setup throws
     if (has_spend_key && has_view_key) wallet->m_account.create_from_keys(address_info.address, spend_key_sk, view_key_sk);
     else if (has_spend_key) wallet->m_account.generate(spend_key_sk, true, false);
     else wallet->m_account.create_from_viewkey(address_info.address, view_key_sk);
@@ -1369,7 +1369,7 @@ namespace monero {
     }
     else if (config.m_restore_height != boost::none) throw std::runtime_error("Cannot restore wallet from height: wallet is not connected to lws");
 
-    return wallet;
+    return wallet.release();
   }
 
   monero_wallet_light* monero_wallet_light::create_wallet_random(monero_wallet_config& config, const std::shared_ptr<monero_rpc_connection>& rpc) {
@@ -1382,7 +1382,7 @@ namespace monero {
     if (!monero_utils::is_valid_language(config_normalized.m_language.get())) throw std::runtime_error("Unknown language: " + config_normalized.m_language.get());
 
     // initialize random wallet account
-    monero_wallet_light* wallet = new monero_wallet_light(rpc);
+    std::unique_ptr<monero_wallet_light> wallet(new monero_wallet_light(rpc)); // freed when the setup throws
     crypto::secret_key spend_key_sk = wallet->m_account.generate();
 
     // initialize remaining wallet
@@ -1405,7 +1405,7 @@ namespace monero {
       }
     }
 
-    return wallet;
+    return wallet.release();
   }
 
   // ----------------------------- WALLET METHODS -----------------------------
@@ -1427,6 +1427,14 @@ namespace monero {
   std::shared_ptr<monero_rpc_connection> monero_wallet_light::get_rpc_connection() const {
     assert_not_closed();
     return m_rpc;
+  }
+
+  void monero_wallet_light::set_daemon_connection(const std::string& uri, const std::string& username, const std::string& password, const std::string& proxy_uri, const boost::optional<bool>& is_trusted) {
+    throw std::runtime_error("Cannot set daemon connection for light wallet: light wallets use a light wallet server (monero-lws), not a daemon");
+  }
+
+  void monero_wallet_light::set_daemon_connection(const std::shared_ptr<monero_rpc_connection>& connection, const boost::optional<bool>& is_trusted) {
+    throw std::runtime_error("Cannot set daemon connection for light wallet: light wallets use a light wallet server (monero-lws), not a daemon");
   }
 
   bool monero_wallet_light::is_connected_to_daemon() const {
@@ -1542,6 +1550,9 @@ namespace monero {
 
   void monero_wallet_light::scan_txs(const std::vector<std::string>& tx_ids) {
     assert_not_closed();
+    // a light wallet server has no call for the transactions of ids, so the wallet cannot scan them: it
+    // syncs, which picks up every transaction the server has for the account
+    if (!tx_ids.empty()) throw std::runtime_error("command not supported by light wallet: scanning transactions of ids");
     sync();
   }
 
@@ -2254,7 +2265,7 @@ namespace monero {
     // this wallet only has raw tx bytes cached for txs it itself built and relayed
     std::shared_ptr<monero_tx_wallet> cached_tx = m_cache->get_self_constructed_tx(tx_hash);
     if (cached_tx == nullptr || cached_tx->m_full_hex == boost::none || cached_tx->m_full_hex->empty()) {
-      throw std::runtime_error("No tx secret key is stored for this tx");
+      throw std::runtime_error("No tx is stored for this tx hash: a light wallet checks a tx key against the raw tx of one it built itself");
     }
 
     cryptonote::blobdata tx_blob;
@@ -2269,16 +2280,32 @@ namespace monero {
       received_amount = tx_builder.compute_amount_received(tx, _tx_key, additional_tx_keys, info.address);
     }
 
-    bool in_tx_pool = cached_tx->m_in_tx_pool != boost::none && cached_tx->m_in_tx_pool.get();
+    // a tx that the wallet relayed is in the pool until the next sync sees it in the chain: the state of
+    // the chain names it, and not the copy that the relay left, which stays in the pool forever
+    bool in_tx_pool;
     uint64_t num_confirmations = 0;
-    if (!in_tx_pool) {
-      uint64_t tx_height = cached_tx->get_height().value_or(0);
-      uint64_t chain_height = get_daemon_height();
-      if (chain_height > tx_height) num_confirmations = chain_height - tx_height;
+    try {
+      const auto tx = m_cache->get_tx(tx_hash);
+      in_tx_pool = tx->m_mempool.get();
+      if (!in_tx_pool) {
+        uint64_t tx_height = tx->m_height.get();
+        uint64_t chain_height = get_daemon_height();
+        if (chain_height > tx_height) num_confirmations = chain_height - tx_height;
+      }
+    } catch (const std::runtime_error&) {
+      // the tx is not in the store of the account yet, so only the copy of the relay tells its state
+      in_tx_pool = cached_tx->m_in_tx_pool != boost::none && cached_tx->m_in_tx_pool.get();
+      if (!in_tx_pool) {
+        uint64_t tx_height = cached_tx->get_height().value_or(0);
+        uint64_t chain_height = get_daemon_height();
+        if (chain_height > tx_height) num_confirmations = chain_height - tx_height;
+      }
     }
 
     std::shared_ptr<monero_check_tx> check_tx = std::make_shared<monero_check_tx>();
-    check_tx->m_is_good = true; // check is good if we get this far
+    // a key that is not the one of the tx, or a tx that did not pay the address, receives nothing: the
+    // check says it is not good and not that it erred
+    check_tx->m_is_good = received_amount > 0;
     check_tx->m_received_amount = received_amount;
     check_tx->m_in_tx_pool = in_tx_pool;
     check_tx->m_num_confirmations = num_confirmations;
@@ -2289,12 +2316,16 @@ namespace monero {
     assert_not_closed();
     sync_op_lock op_lock(*this); // do not refresh while modifying outputs
     m_cache->set_key_image_frozen(key_image, true);
+    // the frozen money leaves the balance that the wallet answers, which the change of the flag has to
+    // recalculate or the wallet says it has money that its spend path refuses
+    m_cache->calculate_balance();
   }
 
   void monero_wallet_light::thaw_output(const std::string& key_image) {
     assert_not_closed();
     sync_op_lock op_lock(*this); // do not refresh while modifying outputs
     m_cache->set_key_image_frozen(key_image, false);
+    m_cache->calculate_balance();
   }
 
   bool monero_wallet_light::is_output_frozen(const std::string& key_image) {
@@ -3096,10 +3127,13 @@ namespace monero {
     struct block_notifier : monero_wallet_listener {
       boost::mutex* temp;
       boost::condition_variable* cv;
-      uint64_t last_height;
+      uint64_t last_height = 0;
+      bool notified = false;
       block_notifier(boost::mutex* temp, boost::condition_variable* cv) { this->temp = temp; this->cv = cv; }
       void on_new_block(uint64_t height) {
+        boost::mutex::scoped_lock lock(*temp);
         last_height = height;
+        notified = true;
         cv->notify_one();
       }
     } block_listener(&temp, &cv);
@@ -3107,15 +3141,20 @@ namespace monero {
     // register the listener
     add_listener(block_listener);
 
-    // wait until condition variable is notified
-    boost::mutex::scoped_lock lock(temp);
-    cv.wait(lock);
+    // wait until the listener reports a block, which a wallet that does not sync in the background
+    // never gets: the wait gives up after a minute instead of staying for one
+    uint64_t height;
+    {
+      boost::mutex::scoped_lock lock(temp);
+      cv.wait_for(lock, boost::chrono::minutes(1), [&block_listener]() { return block_listener.notified; });
+      height = block_listener.last_height;
+    }
 
     // unregister the listener
     remove_listener(block_listener);
 
     // return last height
-    return block_listener.last_height;
+    return height;
   }
 
   bool monero_wallet_light::is_multisig_import_needed() const {
@@ -3707,7 +3746,9 @@ namespace monero {
 
       if (restore_height < current_height) {
         if (last_height < restore_height) last_height = restore_height;
-        uint64_t blocks_fetched = current_height - last_height;
+        // the server can name a start height above the height that the wallet scanned, which the subtraction
+        // below would wrap around on: the wallet fetched nothing then
+        uint64_t blocks_fetched = current_height > last_height ? current_height - last_height : 0;
         result.m_num_blocks_fetched = blocks_fetched;
 
         if (current_height > last_height) {
