@@ -168,12 +168,15 @@ namespace monero {
       return response;
     }
 
-    // submits a tx and throws if it is not accepted
+    // submits a tx and throws if the server does not put it on the network
     void relay_tx(const std::string& tx_hex) const {
       std::shared_ptr<monero_submit_raw_tx_response> response;
       try { response = submit_raw_tx(tx_hex); }
       catch (const std::exception& e) { throw std::runtime_error(std::string("Failed to commit tx: ") + e.what()); }
-      if (response->m_status == boost::none || response->m_status.get() != std::string("OK")) throw std::runtime_error("Failed to commit tx");
+      if (response->m_status == boost::none || response->m_status.get() != std::string("OK")) throw std::runtime_error("Failed to commit tx" + (response->m_status != boost::none ? ": " + response->m_status.get() : std::string()));
+      // the server can name a tx it accepted without putting it on the network, which the not relayed
+      // flag says: a tx that stayed with the server failed the same as one it refused
+      if (response->m_not_relayed.value_or(false)) throw std::runtime_error("Failed to commit tx: not relayed");
     }
 
     bool is_connected() const {
@@ -1767,8 +1770,12 @@ namespace monero {
     assert_not_closed();
     sync_op_lock op_lock(*this); // do not refresh while relaying txs
 
-    // relay each metadata as a tx
+    // relay each metadata as a tx; the transactions relay one by one, so a failure after the first leaves them
+    // on the network that no returned list names: a submit that fails is collected per transaction and the set
+    // is tried to its end, and the report names the hashes that went out, so a caller that rebuilds knows what
+    // already pays
     std::vector<std::string> tx_hashes;
+    std::vector<std::string> failed;
     for (const auto& tx_metadata : tx_metadatas) {
       // parse tx metadata hex
       cryptonote::blobdata blob;
@@ -1795,21 +1802,46 @@ namespace monero {
 
       // commit tx
       std::string full_hex = epee::string_tools::buff_to_hex_nodelimer(tx_to_blob(ptx.tx));
-      try { m_client->submit_raw_tx(full_hex); }
-      catch (const std::exception& e) { throw std::runtime_error("Failed to commit tx"); }
-      std::string change_pubkey;
-      std::shared_ptr<monero_tx_wallet> tx = monero_wallet_utils::ptx_to_tx(ptx, static_cast<cryptonote::network_type>(m_network_type), this, &change_pubkey);
-      tx->m_full_hex = full_hex;
-      m_cache->add_unconfirmed_tx(tx, change_pubkey);
-      // collect resulting hash
+      std::string failure;
+      try { m_client->relay_tx(full_hex); }
+      catch (const std::exception& e) { failure = e.what(); }
+      if (!failure.empty()) {
+        failed.push_back(failure);
+        continue;
+      }
+      // the tx is on the network now, so a failure of the bookkeeping that follows is reported with its
+      // hash and the set is tried to its end like a submit that fails
       std::string pending_tx_hash = epee::string_tools::pod_to_hex(cryptonote::get_transaction_hash(ptx.tx));
+      try {
+        // the key of the transaction that the wallet built is stored with its hash, which the check of a
+        // payment reads: the wallet knows it only here, at the relay, since the construction made it
+        if (ptx.tx_key != crypto::null_skey) {
+          const crypto::hash txid = get_transaction_hash(ptx.tx);
+          m_cache->m_tx_keys[txid] = ptx.tx_key;
+          m_cache->m_additional_tx_keys[txid] = ptx.additional_tx_keys;
+        }
+        std::string change_pubkey;
+        std::shared_ptr<monero_tx_wallet> tx = monero_wallet_utils::ptx_to_tx(ptx, static_cast<cryptonote::network_type>(m_network_type), this, &change_pubkey);
+        tx->m_full_hex = full_hex;
+        m_cache->add_unconfirmed_tx(tx, change_pubkey);
+      } catch (const std::exception& e) {
+        failed.push_back(pending_tx_hash + " relayed but not tracked: " + e.what());
+        continue;
+      }
+      // collect resulting hash
       tx_hashes.push_back(pending_tx_hash);
     }
 
-    if (!tx_metadatas.empty()) m_cache->calculate_balance();
-
-    // notify listeners of spent funds
-    m_wallet_listener->on_spend_tx_hashes(tx_hashes);
+    if (!tx_hashes.empty()) m_cache->calculate_balance(); // the transactions that relayed are in the cache
+    op_lock.unlock(); // the listener reads the balances of the wallet through the lock itself, and the pool that runs it must not wait on this one
+    m_wallet_listener->on_spend_tx_hashes(tx_hashes); // notify listeners of the funds that left, also when a later one failed
+    if (!failed.empty()) {
+      std::string relayed_list;
+      for (const auto& h : tx_hashes) relayed_list += (relayed_list.empty() ? "" : ", ") + h;
+      std::string failed_list;
+      for (const auto& f : failed) failed_list += (failed_list.empty() ? "" : "; ") + f;
+      throw std::runtime_error("failed to relay " + std::to_string(failed.size()) + " of " + std::to_string(tx_metadatas.size()) + " transactions" + (tx_hashes.empty() ? std::string() : "; already relayed: " + relayed_list) + "; " + failed_list);
+    }
 
     // return relayed tx hashes
     return tx_hashes;
@@ -2012,29 +2044,132 @@ namespace monero {
     cryptonote::blobdata blob;
     if (!epee::string_tools::parse_hexstr_to_binbuff(signed_tx_hex, blob)) throw std::runtime_error("Failed to parse hex.");
 
-    std::vector<tools::wallet2::pending_tx> ptx_vector;
-    try { ptx_vector = monero_wallet_utils::parse_signed_tx(blob, m_account.get_keys().m_view_secret_key); }
+    tools::wallet2::signed_tx_set signed_txs;
+    try { signed_txs = monero_wallet_utils::parse_signed_tx(blob, m_account.get_keys().m_view_secret_key); }
     catch (const std::exception &e) { throw std::runtime_error(std::string("Failed to parse signed tx: ") + e.what()); }
 
-    try {
-      std::vector<std::string> tx_hashes;
-      for (auto &ptx: ptx_vector) {
-        const auto res = m_client->submit_raw_tx(epee::string_tools::buff_to_hex_nodelimer(cryptonote::tx_to_blob(ptx.tx)));
-        if (res->m_status == boost::none || res->m_status.get() != std::string("OK")) throw std::runtime_error("Could not relay tx" + signed_tx_hex);
-        crypto::hash txid;
-        txid = cryptonote::get_transaction_hash(ptx.tx);
-        std::string pending_tx_hash = epee::string_tools::pod_to_hex(txid);
-        tx_hashes.push_back(pending_tx_hash);
+    // the outputs of the wallet are named by the one-time key of their transaction and their index in it,
+    // which the spent outputs of the submitted transactions are matched against to attach their key images
+    std::unordered_map<std::string, size_t> identity_to_index;
+    identity_to_index.reserve(m_cache->m_outputs.size());
+    for (size_t j = 0; j < m_cache->m_outputs.size(); ++j) {
+      const auto& out = m_cache->m_outputs[j];
+      if (out->m_tx_pub_key == boost::none || out->m_index == boost::none) continue;
+      identity_to_index[out->m_tx_pub_key.get() + ":" + std::to_string(out->m_index.get())] = j;
+    }
+    hw::device& hwdev = m_account.get_device();
+    bool key_images_changed = false;
+
+    // the transactions relay one by one, so a failure after the first leaves them on the network that no
+    // returned list names: a submit that fails is collected per transaction and the set is tried to its end,
+    // and the report names the hashes that went out, so a caller that rebuilds knows what already pays
+    std::vector<std::string> refused;
+    std::vector<std::string> tx_hashes;
+    for (auto &ptx: signed_txs.ptx) {
+      std::string pending_tx_hash = epee::string_tools::pod_to_hex(cryptonote::get_transaction_hash(ptx.tx));
+      std::string failure;
+      std::string full_hex;
+      try {
+        full_hex = epee::string_tools::buff_to_hex_nodelimer(cryptonote::tx_to_blob(ptx.tx));
+        m_client->relay_tx(full_hex);
+      } catch (const std::exception &e) { failure = e.what(); }
+      if (!failure.empty()) {
+        refused.push_back(pending_tx_hash + ": " + failure);
+        continue;
+      }
+      tx_hashes.push_back(pending_tx_hash);
+      // the tx is on the network now, so a failure of the bookkeeping that follows is reported with its
+      // hash and the set is tried to its end like a submit that fails
+      try {
+        // the key images of the spent outputs are attached to them now that the transaction pays them,
+        // which the wallet's own outputs get from its spend key and the ones of a wallet that only reads
+        // from the signed set: without them the wallet cannot know what a submitted transaction spent
+        // until the server says it, which a submit of its own spending should not wait for
+        if (ptx.construction_data.sources.size() == ptx.tx.vin.size()) {
+          for (size_t j = 0; j < ptx.tx.vin.size(); ++j) {
+            const cryptonote::txin_to_key* in = boost::get<cryptonote::txin_to_key>(&ptx.tx.vin[j]);
+            if (in == nullptr) continue;
+            const auto& src = ptx.construction_data.sources[j];
+            std::string identity = epee::string_tools::pod_to_hex(src.real_out_tx_key) + ":" + std::to_string(src.real_output_in_tx_index);
+            auto pos_it = identity_to_index.find(identity);
+            if (pos_it == identity_to_index.end()) continue; // output no longer tracked, which the next sync corrects
+            auto& unspent_out = m_cache->m_outputs[pos_it->second];
+            std::string key_image_hex = epee::string_tools::pod_to_hex(in->k_image);
+            uint64_t out_index = unspent_out->m_index.get();
+            uint32_t account_idx = unspent_out->m_recipient->m_maj_i;
+            uint32_t subaddress_idx = unspent_out->m_recipient->m_min_i;
+            const std::string& tx_public_key = unspent_out->m_tx_pub_key.get();
+            unspent_out->m_key_image = key_image_hex;
+            m_cache->set_key_image(key_image_hex, pos_it->second);
+            if (m_key_image_cache->get(tx_public_key, out_index, account_idx, subaddress_idx) == nullptr) {
+              auto key_image = std::make_shared<monero_key_image>();
+              key_image->m_hex = key_image_hex;
+              m_key_image_cache->set(key_image, tx_public_key, out_index, account_idx, subaddress_idx);
+            }
+            key_images_changed = true;
+          }
+        } else MWARNING("submit_txs(): signed tx " << pending_tx_hash << " construction data does not match its own input count; relaying it without updating cached key images for its inputs");
+
+        // the key of the transaction that the signer built is stored with its hash, which the check
+        // of a payment reads: a submitted tx is one the wallet paid, the same as one it relayed
+        if (ptx.tx_key != crypto::null_skey) {
+          const crypto::hash txid = get_transaction_hash(ptx.tx);
+          m_cache->m_tx_keys[txid] = ptx.tx_key;
+          m_cache->m_additional_tx_keys[txid] = ptx.additional_tx_keys;
+        }
         std::string change_pubkey;
         std::shared_ptr<monero_tx_wallet> tx = monero_wallet_utils::ptx_to_tx(ptx, static_cast<cryptonote::network_type>(m_network_type), this, &change_pubkey);
+        tx->m_full_hex = full_hex;
         m_cache->add_unconfirmed_tx(tx, change_pubkey);
-      }
 
-      m_wallet_listener->on_spend_tx_hashes(tx_hashes); // notify listeners of spent funds
-      return tx_hashes;
-    } catch (const std::exception &e) {
-      throw std::runtime_error(std::string("Failed to submit signed tx: ") + e.what());
+        // a wallet that only reads submits what another wallet signed, which names the key images of the
+        // outputs that the transaction pays its change: those are seeded too, so the wallet knows its own
+        // spending without waiting for the server
+        if (!signed_txs.tx_key_images.empty()) {
+          crypto::public_key tx_pub_key = cryptonote::get_tx_pub_key_from_extra(ptx.tx);
+          crypto::key_derivation derivation;
+          if (tx_pub_key != crypto::null_pkey && hwdev.generate_key_derivation(tx_pub_key, m_account.get_keys().m_view_secret_key, derivation)) {
+            std::vector<crypto::public_key> additional_tx_pub_keys = cryptonote::get_additional_tx_pub_keys_from_extra(ptx.tx.extra);
+            std::vector<crypto::key_derivation> additional_derivations(additional_tx_pub_keys.size());
+            for (size_t i = 0; i < additional_tx_pub_keys.size(); ++i) {
+              if (!hwdev.generate_key_derivation(additional_tx_pub_keys[i], m_account.get_keys().m_view_secret_key, additional_derivations[i])) {
+                additional_derivations[i] = crypto::key_derivation{};
+              }
+            }
+            for (size_t vout_idx = 0; vout_idx < ptx.tx.vout.size(); ++vout_idx) {
+              crypto::public_key out_key;
+              if (!cryptonote::get_output_public_key(ptx.tx.vout[vout_idx], out_key)) continue;
+              auto tx_ki_it = signed_txs.tx_key_images.find(out_key);
+              if (tx_ki_it == signed_txs.tx_key_images.end()) continue;
+              auto subaddr_recv_info = cryptonote::is_out_to_acc_precomp(m_cache->m_subaddresses, out_key, derivation, additional_derivations, vout_idx, hwdev, cryptonote::get_output_view_tag(ptx.tx.vout[vout_idx]));
+              if (!subaddr_recv_info) continue;
+              auto key_image = std::make_shared<monero_key_image>();
+              key_image->m_hex = epee::string_tools::pod_to_hex(tx_ki_it->second);
+              m_key_image_cache->set(key_image, epee::string_tools::pod_to_hex(tx_pub_key), vout_idx, subaddr_recv_info->index.major, subaddr_recv_info->index.minor);
+            }
+          }
+        }
+      } catch (const std::exception &e) {
+        refused.push_back(pending_tx_hash + " relayed but not tracked: " + e.what());
+        continue;
+      }
     }
+
+    // the attached key images moved the outputs between the spent and the unspent, which the buckets and
+    // the balance of the cache say wrong until they are derived again
+    if (key_images_changed) m_cache->reindex_outputs(m_cache->get_amount());
+
+    m_cache->calculate_balance(); // the pending spends change the balances, which a wallet that does not sync in the background keeps otherwise stale
+    op_lock.unlock(); // the listener reads the balances of the wallet through the lock itself, and the pool that runs it must not wait on this one
+    m_wallet_listener->on_spend_tx_hashes(tx_hashes); // notify listeners of spent funds
+    if (!refused.empty()) {
+      std::string relayed_list;
+      for (const auto& h : tx_hashes) relayed_list += (relayed_list.empty() ? "" : ", ") + h;
+      std::string refused_list;
+      for (const auto& r : refused) refused_list += (refused_list.empty() ? "" : "; ") + r;
+      throw std::runtime_error("the server did not relay " + std::to_string(refused.size()) + " of " + std::to_string(signed_txs.ptx.size()) + " transactions" + (tx_hashes.empty() ? std::string() : "; already relayed: " + relayed_list) + "; not relayed: " + refused_list);
+    }
+    return tx_hashes;
   }
 
   // implementation based on monero-project's wallet2::get_tx_key()
@@ -2222,6 +2357,7 @@ namespace monero {
 
     std::vector<tools::wallet2::tx_construction_data> unsigned_construction_data;
     bool any_relayed = false;
+    std::vector<std::string> relayed_hashes; // the hashes of the chunks that went out, which a failure after them names
 
     // one iteration per chunk of up to max_destinations_per_tx destinations
     for (size_t chunk_start = 0; chunk_start < dests.size(); chunk_start += max_destinations_per_tx) {
@@ -2238,7 +2374,22 @@ namespace monero {
       if (unspent_outs.empty()) throw std::runtime_error("not enough unlocked money");
 
       cryptonote::blobdata tx_blob;
-      tools::wallet2::pending_tx ptx = tx_builder.build(subaddr_account_idx, chunk_dests, config.m_payment_id, chunk_amounts, false, simple_priority, unspent_outs, fee_per_b, fee_mask, tx_blob, chunk_subtract_fee_from);
+      tools::wallet2::pending_tx ptx;
+      try {
+        ptx = tx_builder.build(subaddr_account_idx, chunk_dests, config.m_payment_id, chunk_amounts, false, simple_priority, unspent_outs, fee_per_b, fee_mask, tx_blob, chunk_subtract_fee_from);
+      } catch (const std::exception& e) {
+        // a chunk that cannot build after an earlier one relayed leaves money on the network that
+        // no returned list names: the chunks that went out are heard by the balance and the
+        // listeners, then the failure names them so a caller that rebuilds knows what already pays
+        if (relayed_hashes.empty()) throw;
+        m_cache->calculate_balance();
+        op_lock.unlock(); // the listener reads the balances of the wallet through the lock itself
+        try { m_wallet_listener->on_spend_txs(result); }
+        catch (const std::exception& le) { MWARNING("Failed to notify listeners of spent funds: " << le.what()); }
+        std::string relayed_list;
+        for (const auto& h : relayed_hashes) relayed_list += (relayed_list.empty() ? "" : ", ") + h;
+        throw std::runtime_error(std::string(e.what()) + "; already relayed: " + relayed_list);
+      }
       std::string full_hex = epee::string_tools::buff_to_hex_nodelimer(tx_blob);
 
       if (ptx.tx_key != crypto::null_skey) {
@@ -2267,9 +2418,18 @@ namespace monero {
       bool relayed = false;
       if (relay && !is_view_only()) { // a view-only wallet cannot sign, so it has nothing to relay
         try { m_client->relay_tx(full_hex); }
-        catch (...) {
+        catch (const std::exception& e) {
+          // a chunk that fails to relay after an earlier one relayed leaves money on the network that
+          // no returned list names: the chunks that went out are heard by the balance and the
+          // listeners, then the failure names them so a caller that rebuilds knows what already pays
           m_cache->calculate_balance(); // the txs relayed before this one spent their outputs
-          throw;
+          if (relayed_hashes.empty()) throw;
+          op_lock.unlock(); // the listener reads the balances of the wallet through the lock itself
+          try { m_wallet_listener->on_spend_txs(result); }
+          catch (const std::exception& le) { MWARNING("Failed to notify listeners of spent funds: " << le.what()); }
+          std::string relayed_list;
+          for (const auto& h : relayed_hashes) relayed_list += (relayed_list.empty() ? "" : ", ") + h;
+          throw std::runtime_error(std::string(e.what()) + "; already relayed: " + relayed_list);
         }
         MINFO("monero_wallet_light::create_txs(): relayed tx");
         relayed = true;
@@ -2299,7 +2459,10 @@ namespace monero {
       MINFO("monero_wallet_light::create_txs(): created unconfirmed tx with " << tx->m_outputs.size() << " outputs and " << tx->m_inputs.size() << " inputs");
 
       if (!is_view_only() && relayed) m_cache->add_unconfirmed_tx(tx, change_pubkey);
-      if (relayed) any_relayed = true;
+      if (relayed) {
+        any_relayed = true;
+        relayed_hashes.push_back(epee::string_tools::pod_to_hex(cryptonote::get_transaction_hash(ptx.tx)));
+      }
     }
 
     if (is_view_only()) {
@@ -2316,6 +2479,7 @@ namespace monero {
 
     m_cache->calculate_balance();
 
+    op_lock.unlock(); // the listener reads the balances of the wallet through the lock itself, and the pool that runs it must not wait on this one
     if (any_relayed) m_wallet_listener->on_spend_txs(result);
 
     return result;
@@ -2353,10 +2517,20 @@ namespace monero {
 
     tx_builder tx_builder(static_cast<cryptonote::network_type>(m_network_type), m_account.get_keys(), is_view_only(), *m_client, m_cache);
     std::vector<tools::wallet2::tx_construction_data> unsigned_construction_data;
+    // a sweep of many outputs relays one tx per iteration, so a build that fails after the first leaves
+    // them on the network that no returned list names: the build that fails stops the loop, and the
+    // report names the hashes that went out, so a caller that rebuilds knows what already pays
+    std::vector<std::string> failed;
 
     while (!unspent_outs.empty()) {
       cryptonote::blobdata tx_blob;
-      tools::wallet2::pending_tx ptx = tx_builder.build(subaddr_account_idx, {dest_address}, config.m_payment_id, {}, true, simple_priority, unspent_outs, fee_per_b, fee_mask, tx_blob);
+      tools::wallet2::pending_tx ptx;
+      try {
+        ptx = tx_builder.build(subaddr_account_idx, {dest_address}, config.m_payment_id, {}, true, simple_priority, unspent_outs, fee_per_b, fee_mask, tx_blob);
+      } catch (const std::exception& e) {
+        failed.push_back(e.what());
+        break;
+      }
       std::string full_hex = epee::string_tools::buff_to_hex_nodelimer(tx_blob);
 
       if (ptx.tx_key != crypto::null_skey) {
@@ -2384,8 +2558,20 @@ namespace monero {
       bool relayed = false;
       if (relay && !is_view_only()) { // a view-only wallet cannot sign, so it has nothing to relay
         try { m_client->relay_tx(full_hex); }
-        catch (...) {
+        catch (const std::exception& e) {
+          // the balance is recalculated before the failure is thrown, since the transactions that the
+          // sweep relayed moved the money whatever the failed one did, and the ones that went out are
+          // heard by the listeners, then the failure names them so a caller that rebuilds knows what
+          // already pays
           m_cache->calculate_balance(); // the txs relayed before this one spent their outputs
+          std::string relayed_list;
+          for (const auto& tx : result) if (tx->m_is_relayed == true) relayed_list += (relayed_list.empty() ? "" : ", ") + tx->m_hash.get();
+          if (!relayed_list.empty()) {
+            op_lock.unlock(); // the listener reads the balances of the wallet through the lock itself
+            try { m_wallet_listener->on_spend_txs(result); }
+            catch (const std::exception& le) { MWARNING("Failed to notify listeners of spent funds: " << le.what()); }
+            throw std::runtime_error(std::string(e.what()) + "; already relayed: " + relayed_list);
+          }
           throw;
         }
         MINFO("monero_wallet_light::sweep_account(): relayed tx");
@@ -2416,6 +2602,19 @@ namespace monero {
       if (!is_view_only() && relayed) m_cache->add_unconfirmed_tx(tx, change_pubkey);
     }
 
+    // the balance is recalculated before the failure is thrown, since the transactions that the sweep
+    // relayed moved the money whatever the failed ones did, and a wallet that does not sync in the
+    // background would keep a stale balance with the error
+    m_cache->calculate_balance();
+
+    if (!failed.empty()) {
+      std::string relayed_list;
+      for (const auto& tx : result) if (tx->m_is_relayed == true) relayed_list += (relayed_list.empty() ? "" : ", ") + tx->m_hash.get();
+      std::string failed_list;
+      for (const auto& f : failed) failed_list += (failed_list.empty() ? "" : "; ") + f;
+      throw std::runtime_error("failed to sweep " + std::to_string(failed.size()) + " of the remaining transactions" + (result.empty() ? std::string() : "; already relayed: " + relayed_list) + "; " + failed_list);
+    }
+
     std::string unsigned_tx_hex;
     if (is_view_only()) {
       unsigned_tx_hex = monero_wallet_utils::dump_unsigned_tx(unsigned_construction_data, config.m_payment_id, m_cache->export_outputs(true, 0), m_account.get_keys().m_view_secret_key);
@@ -2426,8 +2625,6 @@ namespace monero {
     tx_set->m_txs = result;
     for (size_t i = 0; i < result.size(); i++) result[i]->m_tx_set = tx_set;
     if (!unsigned_tx_hex.empty()) tx_set->m_unsigned_tx_hex = unsigned_tx_hex;
-
-    m_cache->calculate_balance();
 
     return result;
   }
@@ -2481,6 +2678,7 @@ namespace monero {
     }
 
     // notify listeners of spent funds
+    op_lock.unlock(); // the listener reads the balances of the wallet through the lock itself, and the pool that runs it must not wait on this one
     if (config.m_relay != boost::none && config.m_relay.get()) m_wallet_listener->on_spend_txs(txs);
     return txs;
   }
@@ -2573,6 +2771,7 @@ namespace monero {
 
     m_cache->calculate_balance();
 
+    op_lock.unlock(); // the listener reads the balances of the wallet through the lock itself, and the pool that runs it must not wait on this one
     if (relayed) m_wallet_listener->on_spend_txs(result);
 
     return unconfirmed_tx;
