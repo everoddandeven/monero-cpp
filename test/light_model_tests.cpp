@@ -1,4 +1,6 @@
 #include <stdio.h>
+#include <algorithm>
+#include <map>
 #include <sstream>
 #include <iostream>
 #include "wallet/monero_wallet_light_model.h"
@@ -98,12 +100,73 @@ void test_commitment() {
   check(threw, "a set without the magic throws");
 }
 
+// builds the shape that get_txs() builds for a confirmed tx: a block of its height that lists it,
+// with a transfer and an output that point back at it
+static std::shared_ptr<monero_tx_wallet> tx_with_block(const string& hash, uint64_t height, uint64_t amount) {
+  std::shared_ptr<monero_tx_wallet> tx = std::make_shared<monero_tx_wallet>();
+  tx->m_hash = hash;
+  tx->m_is_confirmed = true;
+  auto transfer = std::make_shared<monero_incoming_transfer>();
+  transfer->m_tx = tx;
+  transfer->m_amount = amount;
+  transfer->m_account_index = 0;
+  transfer->m_subaddress_index = 0;
+  tx->m_incoming_transfers.push_back(transfer);
+  auto output = std::make_shared<monero_output_wallet>();
+  output->m_tx = tx;
+  output->m_amount = amount;
+  output->m_account_index = 0;
+  tx->m_outputs.push_back(output);
+  auto block = std::make_shared<monero_block>();
+  block->m_height = height;
+  block->m_txs.push_back(tx);
+  tx->m_block = block;
+  return tx;
+}
+
+void test_free_of_a_tx_that_shares_its_block() {
+  // the queries of a wallet filter txs out and free them, which the txs of one height answer by
+  // sharing the block that merge_tx groups them in. a free of a tx that still names the shared
+  // block walks the block and strips it off every tx it lists, which the loops of get_txs() and
+  // get_outputs() prevent by detaching the tx from its block first: the two shapes below are the
+  // same filter, with and without the detach
+  auto a = tx_with_block("aa", 5, 100);
+  auto b = tx_with_block("bb", 5, 200);
+  std::map<string, std::shared_ptr<monero_tx_wallet>> tx_map;
+  std::map<uint64_t, std::shared_ptr<monero_block>> block_map;
+  monero_utils::merge_tx(a, tx_map, block_map);
+  monero_utils::merge_tx(b, tx_map, block_map);
+  check(b->m_block == a->m_block, "two txs of one height share a block");
+  auto shared = a->m_block;
+  shared->m_txs.erase(std::remove(shared->m_txs.begin(), shared->m_txs.end(), b), shared->m_txs.end());
+  monero_utils::free(b); // no detach: the free walks the shared block
+  check(a->m_block == nullptr, "a free that walks the shared block strips the survivor of its block");
+  check(a->m_outputs[0]->m_tx == nullptr, "a free that walks the shared block strips the outputs of their tx");
+
+  auto c = tx_with_block("cc", 5, 100);
+  auto d = tx_with_block("dd", 5, 200);
+  tx_map.clear();
+  block_map.clear();
+  monero_utils::merge_tx(c, tx_map, block_map);
+  monero_utils::merge_tx(d, tx_map, block_map);
+  check(d->m_block == c->m_block, "two txs of one height share a block");
+  shared = c->m_block;
+  shared->m_txs.erase(std::remove(shared->m_txs.begin(), shared->m_txs.end(), d), shared->m_txs.end());
+  d->m_block = nullptr; // the detach of the query loops: the free breaks only the cycles of the tx itself
+  monero_utils::free(d);
+  check(c->m_block == shared, "the survivor keeps its block when the filtered tx detaches");
+  check(c->m_outputs[0]->m_tx == c, "the retained outputs keep their tx when the filtered tx detaches");
+  check(c->m_incoming_transfers[0]->m_tx == c, "the retained transfers keep their tx when the filtered tx detaches");
+  check(shared->m_txs.size() == 1 && shared->m_txs[0] == c, "the shared block still carries the survivor");
+}
+
 int main(int argc, const char* argv[]) {
   mlog_configure("log_light_model_tests.txt", true);
   mlog_set_log_level(1);
   test_unspent_outs_validation();
   test_address_txs_validation();
   test_commitment();
+  test_free_of_a_tx_that_shares_its_block();
   MINFO("ALL PASSED");
   return 0;
 }
