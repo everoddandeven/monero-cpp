@@ -170,6 +170,9 @@ namespace monero {
         for (boost::property_tree::ptree::const_iterator it2 = it->second.begin(); it2 != it->second.end(); ++it2) {
           std::shared_ptr<monero_spend> out = std::make_shared<monero_spend>();
           monero_spend::from_property_tree(it2->second, out);
+          if (out->m_amount == boost::none || out->m_tx_pub_key == boost::none || out->m_out_index == boost::none) {
+            throw std::runtime_error("Light wallet server response is missing required spend fields");
+          }
           transaction->m_spent_outputs.push_back(out);
         }
       }
@@ -195,6 +198,9 @@ namespace monero {
         for (boost::property_tree::ptree::const_iterator it2 = it->second.begin(); it2 != it->second.end(); ++it2) {
           std::shared_ptr<monero_output_light> out = std::make_shared<monero_output_light>();
           monero_output_light::from_property_tree(it2->second, out);
+          if (out->m_public_key == boost::none || out->m_global_index == boost::none) {
+            throw std::runtime_error("Light wallet server response is missing required decoy output fields");
+          }
           random_outputs->m_outputs.push_back(out);
         }
       }
@@ -213,7 +219,10 @@ namespace monero {
     if (size() != 2) return indices;
     uint32_t min_i = at(0);
     uint32_t maj_i = at(1);
-    for(uint32_t i = min_i; i <= maj_i; i++) indices.push_back(i);
+    // a range of the whole space of an index would fill the memory with indices, and the last index of
+    // the space wraps when it counts up: the count runs where it cannot wrap
+    if (min_i > maj_i || maj_i - min_i > 16384) throw std::runtime_error("subaddress range is out of the range of an account: [" + std::to_string(min_i) + ", " + std::to_string(maj_i) + "]");
+    for(uint64_t i = min_i; i <= (uint64_t) maj_i; i++) indices.push_back((uint32_t) i);
     return indices;
   }
 
@@ -521,6 +530,15 @@ namespace monero {
         for (boost::property_tree::ptree::const_iterator it2 = it->second.begin(); it2 != it->second.end(); ++it2) {
           std::shared_ptr<monero_tx_light> transaction = std::make_shared<monero_tx_light>();
           monero_tx_light::from_property_tree(it2->second, transaction);
+          // the sync reads the state and the totals of every transaction, and the height of one
+          // the chain carries: a transaction that only the mempool shows names no height, which
+          // the sync itself reads as unconfirmed. one that misses a field it needs errors here,
+          // and not as a crash of the sync deeper in
+          if (transaction->m_hash == boost::none || transaction->m_mempool == boost::none || transaction->m_coinbase == boost::none ||
+              (!transaction->m_mempool.get() && transaction->m_height == boost::none) || transaction->m_unlock_time == boost::none ||
+              transaction->m_total_received == boost::none || transaction->m_total_sent == boost::none) {
+            throw std::runtime_error("Light wallet server response is missing required transaction fields");
+          }
           response->m_transactions.push_back(transaction);
         }
       }
@@ -559,6 +577,12 @@ namespace monero {
         for (boost::property_tree::ptree::const_iterator it2 = it->second.begin(); it2 != it->second.end(); ++it2) {
           std::shared_ptr<monero_output_light> out = std::make_shared<monero_output_light>();
           monero_output_light::from_property_tree(it2->second, out);
+          // the sync reads every field of an unspent output and holds it as spendable money: one
+          // that misses a field errors here, and not as a crash of the sync deeper in
+          if (out->m_amount == boost::none || out->m_public_key == boost::none || out->m_tx_pub_key == boost::none ||
+              out->m_index == boost::none || out->m_global_index == boost::none || out->m_tx_hash == boost::none) {
+            throw std::runtime_error("Light wallet server response is missing required output fields");
+          }
           response->m_outputs.push_back(out);
         }
       }
@@ -735,11 +759,22 @@ namespace monero {
 
   void monero_wallet_light_cache::set_outputs(monero_get_unspent_outs_response& response) {
     boost::lock_guard<boost::recursive_mutex> lock(m_mutex);
+    // a server that omits the mask or answers zero would make the fee computation divide by it: the
+    // value is clamped to a sane bound and read as one at the least, which the fees of a real chain
+    // never notice but a hostile or broken answer cannot turn into a crash
+    static const uint64_t MAX_SANE_FEE_MASK = 1000000; // 100x today's real value
     m_per_byte_fee = response.m_per_byte_fee.value_or(0);
     m_fees = std::move(response.m_fees);
-    m_fee_mask = response.m_fee_mask.value_or(0);
+    m_fee_mask = std::min(response.m_fee_mask.value_or(0), MAX_SANE_FEE_MASK);
     m_amount = response.m_amount.value_or(0);
     m_outputs = std::move(response.m_outputs);
+    // a server that names an output twice counts its money twice and puts its key image twice in one
+    // transaction: the first of each one-time key is kept and the rest are dropped
+    std::unordered_set<std::string> seen_pub_keys;
+    m_outputs.erase(std::remove_if(m_outputs.begin(), m_outputs.end(), [&](const std::shared_ptr<monero_output_light>& output) {
+      if (output->m_public_key == boost::none) return false;
+      return !seen_pub_keys.insert(output->m_public_key.get()).second;
+    }), m_outputs.end());
     std::sort(m_outputs.begin(), m_outputs.end(), [](const std::shared_ptr<monero_output_light>& a, const std::shared_ptr<monero_output_light>& b) {
       return a->m_global_index.value_or(0) < b->m_global_index.value_or(0);
     });

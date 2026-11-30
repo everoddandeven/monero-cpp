@@ -194,16 +194,12 @@ namespace monero {
   // ----------------------- INTERNAL PRIVATE HELPERS -----------------------
 
   bool output_before(const std::shared_ptr<monero_output_light>& ow1, const std::shared_ptr<monero_output_light>& ow2) {
-    // compare by account index, subaddress index, output index, then global index
-    if (ow1->m_recipient->m_maj_i < ow2->m_recipient->m_maj_i) return true;
-    if (ow1->m_recipient->m_maj_i == ow2->m_recipient->m_maj_i) {
-      if (ow1->m_recipient->m_min_i < ow2->m_recipient->m_min_i) return true;
-      if (ow1->m_recipient->m_min_i == ow2->m_recipient->m_min_i) {
-        if (ow1->m_global_index.get() < ow2->m_global_index.get()) return true;
-        if (ow1->m_global_index.get() == ow2->m_global_index.get()) throw std::runtime_error("Should never sort outputs with duplicate indices");
-      }
-    }
-    return false;
+    // compare by account index, subaddress index, amount, then global index: the global index of a
+    // pre-rct output counts within its amount, so two outputs of different amounts can share it
+    if (ow1->m_recipient->m_maj_i != ow2->m_recipient->m_maj_i) return ow1->m_recipient->m_maj_i < ow2->m_recipient->m_maj_i;
+    if (ow1->m_recipient->m_min_i != ow2->m_recipient->m_min_i) return ow1->m_recipient->m_min_i < ow2->m_recipient->m_min_i;
+    if (ow1->m_amount.get() != ow2->m_amount.get()) return ow1->m_amount.get() < ow2->m_amount.get();
+    return ow1->m_global_index.get() < ow2->m_global_index.get();
   }
 
   void normalize_subaddress_indices(const std::shared_ptr<monero_tx_wallet>& tx, const tools::wallet2::pending_tx& ptx, const std::vector<std::shared_ptr<monero_output_light>>& outs) {
@@ -604,8 +600,8 @@ namespace monero {
       std::vector<cryptonote::tx_source_entry> sources;
       LOG_PRINT_L2("preparing outputs");
       for (size_t out_index = 0; out_index < outputs.size(); out_index++) {
+        if (outputs[out_index]->m_amount.get() > UINT64_MAX - found_money) throw std::runtime_error("input amount overflow");
         found_money += outputs[out_index]->m_amount.get();
-        if (found_money > UINT64_MAX) throw std::runtime_error("input amount overflow");
 
         auto src = cryptonote::tx_source_entry{};
         src.amount = outputs[out_index]->m_amount.get();
@@ -673,6 +669,14 @@ namespace monero {
           }
         }
         src.outputs.insert(src.outputs.begin() + real_output_index, real_oe);
+
+        // the ring takes its mixin count in distinct outputs, which a server that answers fewer, or the
+        // same one twice, would shrink: the signature would name a smaller ring than the transaction says
+        if (src.outputs.size() != MIXIN_SIZE + 1) throw std::runtime_error("not enough distinct outputs for mixing");
+        for (size_t j = 1; j < src.outputs.size(); ++j) {
+          if (src.outputs[j].first == src.outputs[j - 1].first) throw std::runtime_error("duplicate mixin output from light wallet server");
+        }
+
         crypto::public_key tx_pub_key = AUTO_VAL_INIT(tx_pub_key);
         if (!epee::string_tools::validate_hex(64, *outputs[out_index]->m_tx_pub_key)) throw std::runtime_error("given an invalid public key");
 
@@ -862,7 +866,7 @@ namespace monero {
         }
       }
 
-      if (!found && !additional_derivations.empty()) {
+      if (!found && output_index < additional_derivations.size()) {
         const crypto::key_derivation& additional_derivation = additional_derivations[output_index];
         if (cryptonote::out_can_be_to_acc(view_tag_opt, additional_derivation, output_index)) {
           if (!crypto::derive_public_key(additional_derivation, output_index, address.m_spend_public_key, derived_out_key)) throw std::runtime_error("Failed to derive public key");
@@ -1149,7 +1153,13 @@ namespace monero {
       return true;
     }
     catch (const monero_rpc_error& ex) {
-      return ex.code == 401;
+      // a light wallet server answers that the account of the keys does not exist with a forbidden, and
+      // never with the unauthorized of an http server
+      if (ex.code == 403) return false;
+      throw;
+    }
+    catch (const monero_error&) {
+      return false; // a server that does not answer has no wallet on it to find
     }
   }
 
@@ -1571,7 +1581,7 @@ namespace monero {
     const uint64_t from_height = restore_height > 0 ? restore_height - 1 : 0;
     auto response = m_client->import_request(from_height);
     if (response->m_import_fee != boost::none && response->m_import_fee.get() > 0) {
-      throw std::runtime_error("Payment is required to rescan blockchain: address " + response->m_payment_address.get() + ", amount " + std::to_string(response->m_import_fee.get()));
+      throw std::runtime_error("Payment is required to rescan blockchain: address " + response->m_payment_address.value_or("") + ", amount " + std::to_string(response->m_import_fee.get()));
     }
     // only update the cache once the server confirms the import took effect; otherwise wait for refresh()
     if (response->m_request_fullfilled != boost::none && response->m_request_fullfilled.get()) {
@@ -2892,8 +2902,10 @@ namespace monero {
   cryptonote::subaddress_index get_transaction_sender(const std::shared_ptr<monero_tx_light>& tx) {
     cryptonote::subaddress_index si = {0,0};
     for (const auto &output : tx->m_spent_outputs) {
-      si.major = output->m_sender->m_maj_i;
-      si.minor = output->m_sender->m_min_i;
+      if (output->m_sender != nullptr) { // sender is a monero-lws-specific field which spec-conformant servers omit
+        si.major = output->m_sender->m_maj_i;
+        si.minor = output->m_sender->m_min_i;
+      }
       break;
     }
     return si;
@@ -2924,7 +2936,7 @@ namespace monero {
     for (const auto &tx : m_cache->get_txs()) {
       uint64_t total_sent = tx->m_total_sent.get();
       uint64_t total_received = tx->m_total_received.get();
-      uint64_t fee = tx->m_fee.get();
+      uint64_t fee = tx->m_fee.value_or(0); // fee is a monero-lws-specific field which spec-conformant servers omit
       bool is_incoming = total_received > 0;
       bool is_outgoing = total_sent > 0;
       bool is_change = is_incoming && is_outgoing;
@@ -3077,8 +3089,9 @@ namespace monero {
         }
 
         for (const auto& spent_output : tx->m_spent_outputs) {
-          uint32_t account_idx = spent_output->m_sender->m_maj_i;
-          uint32_t subaddress_idx = spent_output->m_sender->m_min_i;
+          // sender is a monero-lws-specific field which spec-conformant servers omit; default to the primary address
+          uint32_t account_idx = spent_output->m_sender == nullptr ? 0 : spent_output->m_sender->m_maj_i;
+          uint32_t subaddress_idx = spent_output->m_sender == nullptr ? 0 : spent_output->m_sender->m_min_i;
           uint64_t out_amount = spent_output->m_amount.get();
 
           if (account_idx == sender.major && std::find_if(outgoing_transfer->m_subaddress_indices.begin(), outgoing_transfer->m_subaddress_indices.end(), [subaddress_idx](const uint32_t &idx) { return subaddress_idx == idx; }) == outgoing_transfer->m_subaddress_indices.end()) {
@@ -3431,6 +3444,7 @@ namespace monero {
     const auto pool_key_images = m_cache->get_pool_key_images();
     for (auto& output : outputs) {
       if (!is_output_spent(output, pool_key_images)) continue;
+      if (total_amount < output->m_amount.get()) throw std::runtime_error("output amount exceeds the total amount of the server");
       total_amount -= output->m_amount.get();
     }
 
@@ -3455,11 +3469,16 @@ namespace monero {
       for (const auto& index_range : kv.second) {
         const uint32_t range_start = index_range->at(0);
         const uint32_t range_end = index_range->at(1);
-        for (uint32_t i = range_start; i <= range_end; i++) {
-          if (account_idx == 0 && i == 0) continue;
-          if (has_watermark && i <= watermark) continue;
-          const auto& subaddress_spend_pub_key = hwdev.get_subaddress_spend_public_key(account_keys, {account_idx, i});
-          m_cache->m_subaddresses[subaddress_spend_pub_key] = {account_idx, i};
+        // a server that answers a range of the whole space of an index would loop a derivation per index
+        // of it, and the last index of the space wraps when it counts up: no account holds more
+        // subaddresses than the server itself keeps, and the count runs where it cannot wrap
+        if (range_start > range_end || range_end - range_start > 16384) throw std::runtime_error("subaddress range is out of the range of an account: [" + std::to_string(range_start) + ", " + std::to_string(range_end) + "]");
+        for (uint64_t i = range_start; i <= (uint64_t) range_end; i++) {
+          const uint32_t subaddress_idx = (uint32_t) i;
+          if (account_idx == 0 && subaddress_idx == 0) continue;
+          if (has_watermark && subaddress_idx <= watermark) continue;
+          const auto& subaddress_spend_pub_key = hwdev.get_subaddress_spend_public_key(account_keys, {account_idx, subaddress_idx});
+          m_cache->m_subaddresses[subaddress_spend_pub_key] = {account_idx, subaddress_idx};
         }
         if (range_end > highest) highest = range_end;
       }
