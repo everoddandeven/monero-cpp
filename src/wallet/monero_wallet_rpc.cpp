@@ -222,7 +222,7 @@ namespace monero {
             tx_free_guard free_guard{confirmed_tx};
             unlocked_tx->copy(unlocked_tx, confirmed_tx);
             confirmed_tx->m_is_locked = true;
-            confirmed_tx->m_block = std::make_shared<monero_block>(); // tx copy excludes its block
+            confirmed_tx->m_block = std::make_shared<monero_block>(); // the tx copy shares the block of its source, which this locked view of the tx does not join: it takes the header only
             unlocked_tx->m_block->monero_block_header::copy(unlocked_tx->m_block, confirmed_tx->m_block);
             confirmed_tx->m_block->m_txs.push_back(confirmed_tx);
             notify_outputs(confirmed_tx, generation);
