@@ -55,6 +55,7 @@
 #ifndef monero_utils_h
 #define monero_utils_h
 
+#include <algorithm>
 #include "wallet/monero_wallet_model.h"
 #include "cryptonote_basic/cryptonote_basic.h"
 #include "cryptonote_core/cryptonote_tx_utils.h"
@@ -351,6 +352,13 @@ namespace monero_utils
 
   static void free(std::shared_ptr<monero_tx> tx) {
     if (tx == nullptr) return;
+    // a copy of a tx shares the block of the tx it copies, which is not the copy's to free: the free
+    // walks the block that names the tx, and a block that does not name it is one it only points at,
+    // whose graph its owner frees. A tx that no block names owns its own graph, which a fresh block
+    // gives the free to walk
+    if (tx->m_block != nullptr && std::find(tx->m_block->m_txs.begin(), tx->m_block->m_txs.end(), tx) == tx->m_block->m_txs.end()) {
+      tx->m_block.reset();
+    }
     if (tx->m_block == nullptr) {
       std::shared_ptr<monero_block> block = std::make_shared<monero_block>();
       tx->m_block = block;

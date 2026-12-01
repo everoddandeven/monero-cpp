@@ -139,9 +139,9 @@ void test_free_of_a_tx_that_shares_its_block() {
   check(b->m_block == a->m_block, "two txs of one height share a block");
   auto shared = a->m_block;
   shared->m_txs.erase(std::remove(shared->m_txs.begin(), shared->m_txs.end(), b), shared->m_txs.end());
-  monero_utils::free(b); // no detach: the free walks the shared block
-  check(a->m_block == nullptr, "a free that walks the shared block strips the survivor of its block");
-  check(a->m_outputs[0]->m_tx == nullptr, "a free that walks the shared block strips the outputs of their tx");
+  monero_utils::free(b); // no detach: the free breaks only the cycles of the tx itself
+  check(a->m_block == shared, "the survivor keeps its block when the freed tx is not one the block names");
+  check(a->m_outputs[0]->m_tx == a, "the retained outputs keep their tx when the freed tx is not one the block names");
 
   auto c = tx_with_block("cc", 5, 100);
   auto d = tx_with_block("dd", 5, 200);
