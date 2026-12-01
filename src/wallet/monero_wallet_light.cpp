@@ -3508,6 +3508,11 @@ namespace monero {
     if (_query->m_tx_query == nullptr) _query->m_tx_query = std::make_shared<monero_tx_query>();
     std::shared_ptr<monero_tx_query> tx_query = _query->m_tx_query;
 
+    // the copy that the normalization made is this function's to free: the query and its sub-queries
+    // point at each other, which the shared pointers never break on their own, and a graph that no
+    // exit path frees is one the wallet leaks on every call
+    tx_free_guard _tx_query_guard{tx_query};
+
     // get light wallet data
     std::vector<std::shared_ptr<monero_output_light>> outs;
 
@@ -3553,8 +3558,6 @@ namespace monero {
       if (tx->m_outputs.empty() && tx->m_block != nullptr) tx->m_block.get()->m_txs.erase(std::remove(tx->m_block.get()->m_txs.begin(), tx->m_block.get()->m_txs.end(), tx), tx->m_block.get()->m_txs.end()); // TODO, no way to use const_iterator?
     }
 
-    // free query and return outputs
-    monero_utils::free(tx_query);
     return outputs;
   }
 
