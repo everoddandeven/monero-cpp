@@ -1895,6 +1895,12 @@ namespace monero {
         tx_map.erase(tx->m_hash.get());
         tx_iter = txs.erase(tx_iter);
         if (tx->m_block != nullptr) tx->m_block->m_txs.erase(std::remove(tx->m_block->m_txs.begin(), tx->m_block->m_txs.end(), tx), tx->m_block->m_txs.end()); // TODO, no way to use tx_iter?
+        // the transfers of the tx point at it and it points back at them, which nothing else holds
+        // now: the cycle is broken here or the tx leaks with every query that filters it out. the tx
+        // is detached from its block first, since the txs of one height share it: freeing the block
+        // would strip it off the survivors too
+        tx->m_block = nullptr;
+        monero_utils::free(tx);
       }
     }
     txs = queried_txs;

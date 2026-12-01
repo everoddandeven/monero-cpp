@@ -255,6 +255,13 @@ namespace monero_utils
         tx->m_block = unconfirmed_block;
         unconfirmed_block->m_txs.push_back(tx);
       }
+      else if (std::find(tx->m_block->m_txs.begin(), tx->m_block->m_txs.end(), tx) == tx->m_block->m_txs.end()) {
+        // a copy shares the block of the tx it copies, which does not name it: the free walks only the
+        // txs a block names, so a tx that no block names takes a block of its own
+        if (unconfirmed_block == nullptr) unconfirmed_block = std::make_shared<monero_block>();
+        tx->m_block = unconfirmed_block;
+        unconfirmed_block->m_txs.push_back(tx);
+      }
       std::unordered_set<std::shared_ptr<monero_block>>::const_iterator got = seen_block_ptrs.find(tx->m_block);
       if (got == seen_block_ptrs.end()) {
         seen_block_ptrs.insert(tx->m_block);
@@ -276,6 +283,13 @@ namespace monero_utils
         tx->m_block = unconfirmed_block;
         unconfirmed_block->m_txs.push_back(tx);
       }
+      else if (std::find(tx->m_block->m_txs.begin(), tx->m_block->m_txs.end(), tx) == tx->m_block->m_txs.end()) {
+        // a copy shares the block of the tx it copies, which does not name it: the free walks only the
+        // txs a block names, so a tx that no block names takes a block of its own
+        if (unconfirmed_block == nullptr) unconfirmed_block = std::make_shared<monero_block>();
+        tx->m_block = unconfirmed_block;
+        unconfirmed_block->m_txs.push_back(tx);
+      }
       std::unordered_set<std::shared_ptr<monero_block>>::const_iterator got = seen_block_ptrs.find(tx->m_block);
       if (got == seen_block_ptrs.end()) {
         seen_block_ptrs.insert(tx->m_block);
@@ -286,12 +300,20 @@ namespace monero_utils
   }
 
   static std::vector<std::shared_ptr<monero_block>> get_blocks_from_outputs(std::vector<std::shared_ptr<monero_output_wallet>> outputs) {
+    std::shared_ptr<monero_block> own_block = nullptr; // placeholder for the txs that no block names
     std::vector<std::shared_ptr<monero_block>> blocks;
     std::unordered_set<std::shared_ptr<monero_block>> seen_block_ptrs;
     for (auto const& output : outputs) {
       if (output->m_tx == nullptr) throw std::runtime_error("Output has no tx");
       std::shared_ptr<monero_tx_wallet> tx = std::static_pointer_cast<monero_tx_wallet>(output->m_tx);
       if (tx->m_block == nullptr) throw std::runtime_error("Need to handle unconfirmed output");
+      else if (std::find(tx->m_block->m_txs.begin(), tx->m_block->m_txs.end(), tx) == tx->m_block->m_txs.end()) {
+        // a copy shares the block of the tx it copies, which does not name it: the free walks only the
+        // txs a block names, so a tx that no block names takes a block of its own
+        if (own_block == nullptr) own_block = std::make_shared<monero_block>();
+        tx->m_block = own_block;
+        own_block->m_txs.push_back(tx);
+      }
       std::unordered_set<std::shared_ptr<monero_block>>::const_iterator got = seen_block_ptrs.find(tx->m_block);
       if (got == seen_block_ptrs.end()) {
         seen_block_ptrs.insert(tx->m_block);
@@ -340,6 +362,10 @@ namespace monero_utils
         if (tx_query->m_output_query != nullptr) {
           tx_query->m_output_query->m_tx_query.reset();
           tx_query->m_output_query.reset();
+        }
+        if (tx_query->m_input_query != nullptr) {
+          tx_query->m_input_query->m_tx_query.reset();
+          tx_query->m_input_query.reset();
         }
       }
     }

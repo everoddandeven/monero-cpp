@@ -74,6 +74,15 @@
 
 namespace monero {
 
+  namespace {
+    // break circular references in temporary tx and query graphs on every exit path
+    // cleanup can allocate for blockless txs, so do not let it throw during unwinding
+    struct tx_free_guard {
+      std::shared_ptr<monero_tx> tx;
+      ~tx_free_guard() { try { monero_utils::free(tx); } catch (...) {} }
+    };
+  }
+
   // ------------------------- INITIALIZE CONSTANTS ---------------------------
 
   static const int BULLETPROOF_VERSION = 4; // default bulletproof version
@@ -3246,6 +3255,11 @@ namespace monero {
       _query = tx_query->m_transfer_query;
     }
     std::shared_ptr<monero_tx_query> tx_query = _query->m_tx_query;
+
+    // the copy that the normalization made is this function's to free: the query and its sub-queries
+    // point at each other, which the shared pointers never break on their own, and a graph that no
+    // exit path frees is one the wallet leaks on every call
+    tx_free_guard _tx_query_guard{tx_query};
 
     std::vector<std::shared_ptr<monero_transfer>> transfers;
     std::unordered_map<uint64_t, std::shared_ptr<monero_block>> blocks;
