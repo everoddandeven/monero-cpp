@@ -2830,6 +2830,7 @@ namespace monero {
     // copy query
     std::shared_ptr<monero_tx_query> query_sp = std::make_shared<monero_tx_query>(query); // convert to shared pointer
     std::shared_ptr<monero_tx_query> _query = query_sp->copy(query_sp, std::make_shared<monero_tx_query>()); // deep copy
+    tx_free_guard _query_guard{_query};
 
     // temporarily disable transfer and output queries in order to collect all tx context
     std::shared_ptr<monero_transfer_query> transfer_query = _query->m_transfer_query;
@@ -2926,7 +2927,6 @@ namespace monero {
         monero_utils::free(txs);
         txs.clear();
         txs = get_txs(*_query);
-        monero_utils::free(_query);
         return txs;
       }
     }
@@ -2940,8 +2940,6 @@ namespace monero {
       }
     }
 
-    // free query and return
-    monero_utils::free(_query);
     return txs;
   }
 
