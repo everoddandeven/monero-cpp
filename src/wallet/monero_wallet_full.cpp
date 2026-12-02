@@ -1864,8 +1864,10 @@ namespace monero {
       std::shared_ptr<monero_output_query> temp_output_query = std::make_shared<monero_output_query>();
       temp_output_query->m_tx_query = monero_tx_query::decontextualize(_query->copy(_query, std::make_shared<monero_tx_query>()));
       temp_output_query->m_tx_query->m_output_query = temp_output_query;
+      auto free_output_query = epee::misc_utils::create_scope_leave_handler([&]() {
+        monero_utils::free(temp_output_query->m_tx_query);
+      });
       std::vector<std::shared_ptr<monero_output_wallet>> outputs = get_outputs_aux(*temp_output_query);
-      monero_utils::free(temp_output_query->m_tx_query);
 
       // merge output txs one time while retaining order
       std::unordered_set<std::shared_ptr<monero_tx_wallet>> output_txs;
