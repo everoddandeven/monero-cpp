@@ -71,6 +71,7 @@ namespace {
     boost::property_tree::ptree blocksNode; // array of block strings
     boost::property_tree::ptree txsNodes;   // array of txs per block (array of array)
     boost::property_tree::ptree hashesNode; // array of block hashes
+    boost::property_tree::ptree minerTxHashesNode; // array of miner tx hashes
     for (int blockIdx = 0; blockIdx < blocks.size(); blockIdx++) {
 
       // parse and validate block
@@ -86,6 +87,10 @@ namespace {
         boost::property_tree::ptree hashNode;
         hashNode.put("", epee::string_tools::pod_to_hex(cryptonote::get_block_hash(block)));
         hashesNode.push_back(std::make_pair("", hashNode));
+
+        boost::property_tree::ptree minerTxHashNode;
+        minerTxHashNode.put("", epee::string_tools::pod_to_hex(cryptonote::get_transaction_hash(block.miner_tx)));
+        minerTxHashesNode.push_back(std::make_pair("", minerTxHashNode));
       } else {
         throw std::runtime_error("failed to parse block blob at index " + std::to_string(blockIdx));
       }
@@ -114,6 +119,7 @@ namespace {
     root.add_child("blocks", blocksNode);
     root.add_child("txs", txsNodes);
     root.add_child("block_hashes", hashesNode);
+    root.add_child("miner_tx_hashes", minerTxHashesNode);
   }
 
   // shared by monero_utils::binary_blocks_to_property_tree() and monero_utils::binary_blocks_fast_to_property_tree()
@@ -126,9 +132,11 @@ namespace {
 
     auto blocks = node.get_child("blocks");
     auto block_hashes = node.get_child("block_hashes"); // parallel to "blocks", see add_blocks_and_txs_to_ptree()
+    auto miner_tx_hashes = node.get_child("miner_tx_hashes"); // parallel to "blocks" too
     boost::property_tree::ptree parsed_blocks;
 
     auto hash_it = block_hashes.begin();
+    auto miner_tx_hash_it = miner_tx_hashes.begin();
     for (auto &entry : blocks) {
       const std::string &block_str = entry.second.get_value<std::string>();
       boost::property_tree::ptree block_node;
@@ -137,11 +145,17 @@ namespace {
         block_node.put("hash", hash_it->second.get_value<std::string>());
         ++hash_it;
       }
+      if (miner_tx_hash_it != miner_tx_hashes.end()) {
+        block_node.put("miner_tx_hash", miner_tx_hash_it->second.get_value<std::string>());
+        block_node.put("miner_tx.tx_hash", miner_tx_hash_it->second.get_value<std::string>());
+        ++miner_tx_hash_it;
+      }
       parsed_blocks.push_back(std::make_pair("", block_node));
     }
 
     node.put_child("blocks", parsed_blocks);
     node.erase("block_hashes"); // merged into each block above
+    node.erase("miner_tx_hashes");
 
     auto txs = node.get_child("txs");
     boost::property_tree::ptree all_txs;

@@ -57,6 +57,7 @@
 #include "utils/monero_utils.h"
 #include "rpc/core_rpc_server_commands_defs.h"
 #include "storages/portable_storage_template_helper.h"
+#include "cryptonote_basic/cryptonote_format_utils.h"
 
 namespace monero {
 
@@ -739,6 +740,7 @@ namespace monero {
             is_miner_input = true;
           }
         }
+        tx->m_is_miner_tx = is_miner_input;
         // ignore miner input
         // TODO why?
         if (!is_miner_input) {
@@ -854,6 +856,8 @@ namespace monero {
       tx->m_is_confirmed = false;
     }
 
+    if (gen_utils::bool_equals(true, tx->m_is_miner_tx) && tx->m_fee == boost::none) tx->m_fee = 0;
+
     // initialize remaining known fields
     if (gen_utils::bool_equals(true, tx->m_is_confirmed)) {
       tx->m_relay = true;
@@ -896,7 +900,7 @@ namespace monero {
         for(boost::property_tree::ptree::const_iterator it2 = it->second.begin(); it2 != it->second.end(); ++it2) {
           auto tx = std::make_shared<monero_tx>();
           deserialize_tx(it2->second, tx);
-          tx->m_is_miner_tx = false;
+          if (tx->m_is_miner_tx == boost::none) tx->m_is_miner_tx = false;
           if (pool_txs) {
             tx->m_is_confirmed = false;
             tx->m_in_tx_pool = true;
@@ -990,8 +994,11 @@ namespace monero {
       else if (key == std::string("miner_tx")) {
         auto tx = std::make_shared<monero_tx>();
         deserialize_tx(it->second, tx);
+        if (tx->m_hash == boost::none) tx->m_hash = block->m_miner_tx_hash;
         tx->m_is_miner_tx = true;
         tx->m_is_confirmed = true;
+        tx->m_in_tx_pool = false;
+        tx->m_is_double_spend_seen = false;
         tx->m_is_failed = false;
         tx->m_relay = true;
         tx->m_is_relayed = true;
@@ -1006,6 +1013,16 @@ namespace monero {
         boost::property_tree::ptree json_node;
         boost::property_tree::read_json(iss, json_node);
         deserialize_block(json_node, block, true);
+      }
+    }
+
+    if (!is_nested && block->m_hex != boost::none && block->m_miner_tx != nullptr && block->m_miner_tx->m_full_hex == boost::none) {
+      std::string block_bin;
+      cryptonote::block cn_block;
+      if (epee::string_tools::parse_hexstr_to_binbuff(block->m_hex.get(), block_bin) && cryptonote::parse_and_validate_block_from_blob(block_bin, cn_block)) {
+        auto &miner_tx = block->m_miner_tx;
+        miner_tx->m_full_hex = epee::string_tools::buff_to_hex_nodelimer(cryptonote::tx_to_blob(cn_block.miner_tx));
+        if (cn_block.miner_tx.version > 1) miner_tx->m_prunable_hash = epee::string_tools::pod_to_hex(cryptonote::get_transaction_prunable_hash(cn_block.miner_tx));
       }
     }
 
