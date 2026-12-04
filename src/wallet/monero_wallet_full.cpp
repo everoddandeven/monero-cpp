@@ -2758,7 +2758,8 @@ namespace monero {
 
     // validate request
     if (m_w2->key_on_device()) throw std::runtime_error("command not supported by HW wallet");
-    if (m_w2->watch_only()) throw std::runtime_error("command not supported by view-only wallet");
+    // the describe of an unsigned set needs no spend key: it parses the set and answers the commitment that
+    // the view key takes of it, so a wallet that only reads can describe the set that it built itself
     if (unsigned_tx_hex.empty() && multisig_tx_hex.empty()) throw std::runtime_error("no txset provided");
 
     std::vector <wallet2::tx_construction_data> tx_constructions;
