@@ -300,7 +300,7 @@ namespace monero_utils
   }
 
   static std::vector<std::shared_ptr<monero_block>> get_blocks_from_outputs(std::vector<std::shared_ptr<monero_output_wallet>> outputs) {
-    std::shared_ptr<monero_block> own_block = nullptr; // placeholder for the txs that no block names
+    std::shared_ptr<monero_block> own_block = nullptr; // the container of the txs that no block names
     std::vector<std::shared_ptr<monero_block>> blocks;
     std::unordered_set<std::shared_ptr<monero_block>> seen_block_ptrs;
     for (auto const& output : outputs) {
