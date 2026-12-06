@@ -133,7 +133,9 @@ jobs:
           cd ..
 
       - name: Test binary serialization
-        run: ./build/monero_tests --utils
+        run: |
+          ./build/monero_tests --utils
+          ./build/light_model_tests
 
       - name: Verify libraries
         run: |
@@ -257,7 +259,9 @@ jobs:
 
       - name: Test binary serialization
         shell: msys2 {0}
-        run: ./build/monero_tests --utils
+        run: |
+          ./build/monero_tests --utils
+          ./build/light_model_tests
 
       - name: Verify libraries
         shell: msys2 {0}
@@ -379,7 +383,9 @@ jobs:
           cd ..
 
       - name: Test binary serialization
-        run: ./build/monero_tests --utils
+        run: |
+          ./build/monero_tests --utils
+          ./build/light_model_tests
 
       - name: Verify libraries
         run: |

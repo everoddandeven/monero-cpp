@@ -222,7 +222,7 @@ namespace monero {
             tx_free_guard free_guard{confirmed_tx};
             unlocked_tx->copy(unlocked_tx, confirmed_tx);
             confirmed_tx->m_is_locked = true;
-            confirmed_tx->m_block = std::make_shared<monero_block>(); // tx copy excludes its block
+            confirmed_tx->m_block = std::make_shared<monero_block>(); // the tx copy shares the block of its source, which this locked view of the tx does not join: it takes the header only
             unlocked_tx->m_block->monero_block_header::copy(unlocked_tx->m_block, confirmed_tx->m_block);
             confirmed_tx->m_block->m_txs.push_back(confirmed_tx);
             notify_outputs(confirmed_tx, generation);
@@ -1253,7 +1253,8 @@ namespace monero {
     return *set;
   }
 
-  monero_tx_set monero_wallet_rpc::sign_txs(const std::string& unsigned_tx_hex) {
+  monero_tx_set monero_wallet_rpc::sign_txs(const std::string& unsigned_tx_hex, const boost::optional<std::string>& expected_commitment) {
+    if (expected_commitment != boost::none) throw std::runtime_error("sign_txs() cannot verify a described set on an rpc wallet: describe and sign through one wallet");
     auto params = std::make_shared<monero_sign_describe_transfer_params>(unsigned_tx_hex);
     params->m_export_raw = true;
     params->m_get_tx_keys = true;
@@ -1330,6 +1331,10 @@ namespace monero {
       auto result = m_rpc->send_json_request("check_tx_key", params);
       check->m_is_good = true;
       deserialize_check_tx(result, check);
+      // the wallet behind the rpc answers the fields of the check and not whether the key checked out:
+      // the address received nothing when the key is not the one of the tx, which the other wallets
+      // derive the same way
+      check->m_is_good = check->m_received_amount != boost::none && check->m_received_amount.get() > 0;
     } catch (const monero_rpc_error& ex) {
       normalize_wallet_error(ex);
     }
@@ -1983,6 +1988,12 @@ namespace monero {
         tx_map.erase(tx->m_hash.get());
         tx_iter = txs.erase(tx_iter);
         if (tx->m_block != nullptr) tx->m_block->m_txs.erase(std::remove(tx->m_block->m_txs.begin(), tx->m_block->m_txs.end(), tx), tx->m_block->m_txs.end()); // TODO, no way to use tx_iter?
+        // the transfers of the tx point at it and it points back at them, which nothing else holds
+        // now: the cycle is broken here or the tx leaks with every query that filters it out. the tx
+        // is detached from its block first, since the txs of one height share it: freeing the block
+        // would strip it off the survivors too
+        tx->m_block = nullptr;
+        monero_utils::free(tx);
       }
     }
     txs = queried_txs;
