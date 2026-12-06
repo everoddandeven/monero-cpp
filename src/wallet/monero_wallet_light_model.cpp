@@ -169,6 +169,9 @@ namespace monero {
         spend->m_sender = sender;
       }
     }
+    // a key image the wallet will act on is a 64-character hex string, which a server that sends
+    // anything else names at the parse and not at a frozen-identity check further down the line
+    if (spend->m_key_image != boost::none && !epee::string_tools::validate_hex(64, *spend->m_key_image)) throw std::runtime_error("key image from server is not a hex string of 64 characters");
   }
 
   // --------------------------- MONERO TX LIGHT ---------------------------

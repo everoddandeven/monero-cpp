@@ -1800,7 +1800,9 @@ namespace monero {
       // parse tx metadata hex
       cryptonote::blobdata blob;
       if (!epee::string_tools::parse_hexstr_to_binbuff(tx_metadata, blob)) {
-        throw std::runtime_error("Failed to parse hex");
+        std::string relayed_list;
+        for (const auto& h : tx_hashes) relayed_list += (relayed_list.empty() ? "" : ", ") + h;
+        throw std::runtime_error("failed to parse the hex of transaction " + std::to_string(tx_hashes.size() + 1) + " of " + std::to_string(tx_metadatas.size()) + (tx_hashes.empty() ? std::string() : "; already relayed: " + relayed_list));
       }
 
       // deserialize tx
@@ -1818,7 +1820,11 @@ namespace monero {
           loaded = true;
         } catch (...) {}
       }
-      if (!loaded) throw std::runtime_error("Failed to parse tx metadata");
+      if (!loaded) {
+        std::string relayed_list;
+        for (const auto& h : tx_hashes) relayed_list += (relayed_list.empty() ? "" : ", ") + h;
+        throw std::runtime_error("failed to parse the metadata of transaction " + std::to_string(tx_hashes.size() + 1) + " of " + std::to_string(tx_metadatas.size()) + (tx_hashes.empty() ? std::string() : "; already relayed: " + relayed_list));
+      }
 
       // commit tx
       std::string full_hex = epee::string_tools::buff_to_hex_nodelimer(tx_to_blob(ptx.tx));
